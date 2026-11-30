@@ -17,6 +17,8 @@ ALTER TABLE CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION ADD COLUMN IF NOT EXIST
 
 -- 2. The procedure writes it. Identical to the live body except: FLOWTIME in the select and insert lists, and the
 --    detector's month/hour features computed in the agency's local time instead of the stored offset.
+--    Superseded: sql/irrigation_detection_profile.sql replaces this procedure. The body below is what ran from
+--    2026-11-30 until then, kept as the record of this change.
 CREATE OR REPLACE PROCEDURE CADC_AMI.WAVELET.RUN_ALL_IRRIGATION()
 RETURNS VARCHAR
 LANGUAGE SQL
