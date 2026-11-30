@@ -10,8 +10,9 @@
 --
 -- After this script:
 --   * IRRIGATION_METER_PROFILE holds, per meter, the figures the detector derives from a meter's history (baseline,
---     winter and summer medians, whether the gate passes), computed from all the meter's readings since 2025-01-01 and
---     renewed on the first run of each calendar month.
+--     winter and summer medians, whether the gate passes), computed from the meter's readings of the two years before
+--     the run and renewed on the first run of each calendar month. Two years always hold two summers and two winters,
+--     and the window does not grow. A meter with less history is judged on what it has.
 --   * IRRIGATION_AMOUNT is the detector's row rule as one SQL expression over a reading and its meter's profile. The
 --     daily run, the recompute and the checks below all call it, so they cannot disagree. DETECT_IRRIGATION_V4 is no
 --     longer called; it stays in place for reproducing rows written before this script.
@@ -82,9 +83,9 @@ $$
 $$;
 
 -- 3c. Profiles. Every meter of the listed agencies (one agency when ONLY_ORG is given) that has a reading since
---     ACTIVE_SINCE and no profile dated in RUN_AT's calendar month (Pacific) gets one, computed from all its readings
---     from 2025-01-01 00:00 Pacific, where every agency's detection history starts, up to RUN_AT. The figures are the
---     ones DETECT_IRRIGATION_V4 derives from the rows it is given:
+--     ACTIVE_SINCE and no profile dated in RUN_AT's calendar month (Pacific) gets one, computed from its readings of
+--     the two years up to RUN_AT, or from what it has when its history is shorter. The figures are the ones
+--     DETECT_IRRIGATION_V4 derives from the rows it is given:
 --       baseline       10th percentile of the non-zero readings; their median when there are 10 or fewer; 0 when none
 --       winter median  median of the readings in January and February (Pacific months), 0 when there are none
 --       summer median  the same for July and August
@@ -98,10 +99,11 @@ EXECUTE AS OWNER
 AS
 $$
 DECLARE
-    history_start TIMESTAMP_TZ DEFAULT '2025-01-01 00:00:00 -08:00'::TIMESTAMP_TZ;
+    history_start TIMESTAMP_TZ;
     profile_date DATE;
     profiles_written INTEGER DEFAULT 0;
 BEGIN
+    history_start := DATEADD('year', -2, RUN_AT);
     profile_date := CONVERT_TIMEZONE('America/Los_Angeles', RUN_AT)::DATE;
     INSERT INTO CADC_AMI.WAVELET.IRRIGATION_METER_PROFILE
         (SOURCE, DEVICE_ID, PROFILE_DATE, HISTORY_START, HISTORY_END, N_READINGS, N_NONZERO, BASELINE,

@@ -5,8 +5,8 @@ Loads a few meters' hourly readings into a scratch schema in a separate test dat
 detection procedures from sql/irrigation_detection_profile.sql and the post-processor's leak and
 irrigation steps on them, and checks:
 - detection: every reading is classified once, readings that arrive late are classified too, each
-  meter is judged against a profile of its whole history (so a daily run, a recompute and a single
-  pass of the detector DETECT_IRRIGATION_V4 over the history give the same rows), and each hour
+  meter is judged against a profile of its last two years (so a daily run, a recompute and a single
+  pass of the detector DETECT_IRRIGATION_V4 over those two years give the same rows), and each hour
   keeps its real moment (UTC-stored and Pacific-stored meters, the daylight-saving fall-back hour);
 - events: those that cross the seam between two post-processor windows stay whole, and leaks are
   not stacked.
@@ -149,16 +149,20 @@ METERS = {
         lambda instant: -1.0 if instant == NEGATIVE_HOUR else _small_jumps(instant),
     ),
     "no-winter": (PACIFIC, _small_jumps),
+    "old-summer": (UTC, _small_jumps),
     # The readings of two of its days arrive after the first runs (LATE_FIRST, LATE_SECOND)
     "late-hours": (UTC, _waters_at_six),
 }
 
 # Readings from earlier in a meter's history, outside the 200 days the procedure classifies: (year, month,
-# value), twelve hours a day on the 10th to the 14th. They only feed the meter's profile.
+# value), twelve hours a day on the 10th to the 14th. They only feed the meter's profile, which is computed
+# from the two years before the run.
 SEASONS = {
     "gate-passes": [(2025, 7, 2.0), (2026, 1, 1.0)],  # summer twice the winter
     "gate-fails": [(2025, 7, 2.0), (2026, 1, 2.0)],  # no difference
     "no-winter": [(2025, 7, 2.0)],  # nothing to compare the summer with
+    # Its only summer is more than two years back, so the profile does not see it
+    "old-summer": [(2023, 7, 2.0), (2026, 1, 1.0)],
 }
 
 # Hours of late-hours that are loaded after the first runs, and after the first run of the next month
@@ -463,14 +467,14 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             "readings": cls._query(
                 "SELECT COUNT(*) FROM READINGS WHERE INTERVAL_VALUE IS NOT NULL AND FLOWTIME >= '2026-10-01'"
             )[0][0],
-            # The stored rows against one pass of the detector over every reading of each meter
+            # The stored rows against one pass of the detector over each meter's last two years of readings
             "one_pass": tuple(cls._query(f"""
                 WITH fed AS (
                     SELECT ORG_ID, DEVICE_ID, FLOWTIME, INTERVAL_VALUE,
                            MONTH(CONVERT_TIMEZONE('America/Los_Angeles', FLOWTIME)) AS MONTH_NUM,
                            HOUR(CONVERT_TIMEZONE('America/Los_Angeles', FLOWTIME)) AS HOUR_NUM
                     FROM READINGS
-                    WHERE INTERVAL_VALUE IS NOT NULL
+                    WHERE INTERVAL_VALUE IS NOT NULL AND FLOWTIME >= '2024-12-01'
                 ), one_pass AS (
                     SELECT res.DEVICE_ID, res.TIMESTAMP AS FLOWTIME, res.TOTAL_READING,
                            res.NON_IRRIGATION_READING, res.IRRIGATION_READING
@@ -517,7 +521,7 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
                     SELECT DEVICE_ID, COUNT_IF(IRRIGATION_READING > 0),
                            MIN(IFF(IRRIGATION_READING > 0, IRRIGATION_READING, NULL)), MAX(IRRIGATION_READING)
                     FROM GLOBAL_IRRIGATION_DETECTION
-                    WHERE DEVICE_ID IN ('gate-passes', 'gate-fails', 'no-winter', 'few-readings')
+                    WHERE DEVICE_ID IN ('gate-passes', 'gate-fails', 'no-winter', 'old-summer', 'few-readings')
                     GROUP BY 1
                 """)
             },
@@ -576,7 +580,7 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             self.assertTrue(result.endswith(": 0 new rows inserted"), self.call_results)
 
     def test_rows_equal_one_pass_of_the_detector_over_each_meters_history(self):
-        # A daily run sees a meter's profile, the detector DETECT_IRRIGATION_V4 sees every reading at once
+        # A daily run sees a meter's profile, the detector DETECT_IRRIGATION_V4 sees its two years at once
         compared, missing_from_one_pass, differing = self.detection_facts["one_pass"]
         self.assertEqual(self.detection_facts["rows"], compared)
         self.assertEqual(0, missing_from_one_pass)
@@ -588,6 +592,7 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         self.assertEqual((41, 5.0, 5.0), amounts["gate-passes"])
         self.assertEqual((41, 5.0, 5.0), amounts["no-winter"])
         self.assertEqual((0, None, 0.0), amounts["gate-fails"])
+        self.assertEqual((0, None, 0.0), amounts["old-summer"])
 
     def test_profiles_hold_the_figures_of_the_meters_history(self):
         profiles = self.detection_facts["profiles"]
@@ -595,6 +600,8 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             ("gate-passes", True, 60, 60),
             ("gate-fails", False, 60, 60),
             ("no-winter", True, 0, 60),
+            # The summer of 2023 is outside the profile's two years
+            ("old-summer", False, 60, 0),
             ("quiet", False, 0, 0),
         ):
             with self.subTest(device_id=device_id):
@@ -616,7 +623,7 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         )
 
     def test_one_profile_per_meter_and_calendar_month(self):
-        # Three runs in November on the ten meters that had readings: one profile each
+        # Three runs in November on the meters that had readings: one profile each
         self.assertEqual((len(METERS), len(METERS)), self.profiles_after_first_runs)
         profiles = self.detection_facts["profiles"]
         self.assertEqual(set(METERS) | {"few-readings"}, set(profiles))
