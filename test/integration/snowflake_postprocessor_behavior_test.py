@@ -78,9 +78,11 @@ WATERING = 20.0
 # meter's readings of July and August with those of January and February.
 SMALL_JUMP = 6.0
 
-# The procedures' "now". The test puts these in place of the current time in the SQL, so the 200-day window
-# and the profile's calendar month do not depend on the day the test runs. Both are after the last fixture hour.
-FIRST_RUN_AT = "2026-11-24 06:00:00 -08:00"
+# The procedures' "now". The test puts these in place of the current time in the SQL, so the 30-day window
+# and the profile's calendar month do not depend on the day the test runs. The fixture is 41 days long, so
+# it takes two runs two weeks apart to classify it, as the daily runs would.
+FIRST_RUN_AT = "2026-11-10 06:00:00 -08:00"
+SECOND_RUN_AT = "2026-11-24 06:00:00 -08:00"
 NEXT_MONTH_RUN_AT = "2026-12-01 06:00:00 -08:00"
 
 
@@ -154,7 +156,7 @@ METERS = {
     "late-hours": (UTC, _waters_at_six),
 }
 
-# Readings from earlier in a meter's history, outside the 200 days the procedure classifies: (year, month,
+# Readings from earlier in a meter's history, outside the days the procedure classifies: (year, month,
 # value), twelve hours a day on the 10th to the 14th. They only feed the meter's profile, which is computed
 # from the two years before the run.
 SEASONS = {
@@ -174,6 +176,12 @@ LATE_SECOND = (
     datetime.datetime(2026, 11, 12, 0, tzinfo=UTC),
     datetime.datetime(2026, 11, 12, 23, tzinfo=UTC),
 )
+# Hours of late-hours that are loaded only before the run of the next month, when they are more than 30 days
+# old: the daily run leaves them, the recompute classifies them
+TOO_LATE = (
+    datetime.datetime(2026, 10, 20, 0, tzinfo=UTC),
+    datetime.datetime(2026, 10, 20, 5, tzinfo=UTC),
+)
 # A meter first seen with the late readings. Eight readings, so its baseline is their median (1.0), and the
 # 30.0 hour is 29.0 above it.
 FEW_READINGS_FROM = datetime.datetime(2026, 11, 22, 0, tzinfo=UTC)
@@ -191,11 +199,11 @@ def _row(device_id, stored_tz, hour, value):
 
 def _fixture_rows():
     """
-    (device id, the reading's moment as ISO text with its stored offset, interval value), in three batches:
-    the readings present from the start, those that arrive after the first runs, and those that arrive
-    before the run in the next month.
+    (device id, the reading's moment as ISO text with its stored offset, interval value), in four batches:
+    the readings present from the start, those that arrive after the first runs, those that arrive
+    before the run in the next month, and among the last those for hours more than 30 days back.
     """
-    on_time, late_first, late_second = [], [], []
+    on_time, late_first, late_second, too_late = [], [], [], []
     hour = FIRST_HOUR
     while hour <= LAST_HOUR:
         for device_id, (stored_tz, value) in METERS.items():
@@ -204,6 +212,8 @@ def _fixture_rows():
                 batch = late_first
             elif device_id == "late-hours" and _in(hour, *LATE_SECOND):
                 batch = late_second
+            elif device_id == "late-hours" and _in(hour, *TOO_LATE):
+                batch = too_late
             batch.append(_row(device_id, stored_tz, hour, value(hour)))
         hour += datetime.timedelta(hours=1)
     for device_id, blocks in SEASONS.items():
@@ -215,7 +225,7 @@ def _fixture_rows():
     for offset, value in enumerate(FEW_READINGS):
         hour = FEW_READINGS_FROM + datetime.timedelta(hours=offset)
         late_first.append(_row("few-readings", PACIFIC, hour, value))
-    return on_time, late_first, late_second
+    return on_time, late_first, late_second, too_late
 
 
 def _insert_readings(cursor, rows):
@@ -377,17 +387,25 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             detection_table="global_irrigation_detection",
             readings_table="readings",
         )
-        on_time, late_first, late_second = _fixture_rows()
+        on_time, late_first, late_second, too_late = _fixture_rows()
         cls.late_first_rows = len(late_first)
         cls.late_second_rows = len(late_second)
+        cls.too_late_rows = len(too_late)
 
         def run_daily():
             cursor.execute(f"CALL {cls.qualified_schema}.RUN_ALL_IRRIGATION()")
             return cursor.fetchone()[0]
 
-        # Three runs on the readings present from the start
+        def set_run_at(run_at):
+            for statement in _detection_objects(cls.qualified_schema, run_at):
+                cursor.execute(statement)
+
+        # A run classifies the last 30 days and the fixture is 41 days long: a run on November 10 and one on
+        # November 24, each made twice
         _insert_readings(cursor, on_time)
-        cls.call_results = [run_daily() for _ in range(3)]
+        cls.call_results = [run_daily(), run_daily()]
+        set_run_at(SECOND_RUN_AT)
+        cls.call_results += [run_daily(), run_daily()]
         cls.profiles_after_first_runs = tuple(
             cls._query(
                 "SELECT COUNT(*), COUNT(DISTINCT DEVICE_ID) FROM IRRIGATION_METER_PROFILE"
@@ -396,20 +414,24 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         # Readings that arrive late, for hours two weeks back, and a meter not seen before
         _insert_readings(cursor, late_first)
         cls.late_call_results = [run_daily() for _ in range(2)]
-        # More late readings, classified by a run in the next calendar month
-        for statement in _detection_objects(cls.qualified_schema, NEXT_MONTH_RUN_AT):
-            cursor.execute(statement)
-        _insert_readings(cursor, late_second)
+        # More late readings, some of them for hours more than 30 days back, and a run in the next calendar month
+        set_run_at(NEXT_MONTH_RUN_AT)
+        _insert_readings(cursor, late_second + too_late)
         cls.next_month_call_result = run_daily()
         # Facts about the detection rows as the daily runs wrote them, before the recompute replaces them
         # and before missing-flowtime loses some
         cls.detection_facts = cls._detection_facts()
 
-        # The recompute over every fixture day
-        fingerprint = """
+        # The recompute over every fixture day. It writes back the rows of the daily runs, and the hours that
+        # arrived more than 30 days late (late-hours is stored in UTC, so its TIMESTAMP is the UTC clock)
+        too_late_hours = f"""DEVICE_ID = 'late-hours'
+                  AND TIMESTAMP >= '{TOO_LATE[0].strftime("%Y-%m-%d %H:%M")}'
+                  AND TIMESTAMP <= '{TOO_LATE[1].strftime("%Y-%m-%d %H:%M")}'"""
+        fingerprint = f"""
             SELECT COUNT(*),
                    HASH_AGG(DEVICE_ID, FLOWTIME, TIMESTAMP, TOTAL_READING, NON_IRRIGATION_READING, IRRIGATION_READING)
             FROM GLOBAL_IRRIGATION_DETECTION
+            WHERE NOT ({too_late_hours})
         """
         cls.rows_before_recompute = tuple(cls._query(fingerprint)[0])
         cursor.execute(
@@ -417,6 +439,9 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         )
         cls.recompute_result = cursor.fetchone()[0]
         cls.rows_after_recompute = tuple(cls._query(fingerprint)[0])
+        cls.too_late_rows_after_recompute = cls._query(
+            f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {too_late_hours}"
+        )[0][0]
         cls.profile_dates_after_recompute = [
             row[0]
             for row in cls._query(
@@ -463,7 +488,7 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             "rows": cls._query("SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION")[0][
                 0
             ],
-            # The season readings of 2025 and January 2026 are outside the 200 days the procedure classifies
+            # The season readings of 2023, 2025 and January 2026 are far outside the 30 days a run classifies
             "readings": cls._query(
                 "SELECT COUNT(*) FROM READINGS WHERE INTERVAL_VALUE IS NOT NULL AND FLOWTIME >= '2026-10-01'"
             )[0][0],
@@ -575,9 +600,23 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
     def test_procedure_classifies_every_reading_once_and_another_call_adds_nothing(
         self,
     ):
-        self.assertEqual(self.detection_facts["readings"], self.detection_facts["rows"])
-        for result in self.call_results[1:]:
+        # Every reading but the ones that arrived more than 30 days late
+        self.assertEqual(
+            self.detection_facts["readings"] - self.too_late_rows,
+            self.detection_facts["rows"],
+        )
+        for result in (self.call_results[1], self.call_results[3]):
             self.assertTrue(result.endswith(": 0 new rows inserted"), self.call_results)
+
+    def test_readings_more_than_30_days_late_wait_for_the_recompute(self):
+        # The run of December 1 wrote the readings of November 12 and left those of October 20
+        self.assertTrue(
+            self.next_month_call_result.endswith(
+                f": {self.late_second_rows} new rows inserted"
+            ),
+            self.next_month_call_result,
+        )
+        self.assertEqual(self.too_late_rows, self.too_late_rows_after_recompute)
 
     def test_rows_equal_one_pass_of_the_detector_over_each_meters_history(self):
         # A daily run sees a meter's profile, the detector DETECT_IRRIGATION_V4 sees its two years at once
@@ -623,13 +662,15 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         )
 
     def test_one_profile_per_meter_and_calendar_month(self):
-        # Three runs in November on the meters that had readings: one profile each
+        # Four runs in November on the meters that had readings: one profile each
         self.assertEqual((len(METERS), len(METERS)), self.profiles_after_first_runs)
         profiles = self.detection_facts["profiles"]
         self.assertEqual(set(METERS) | {"few-readings"}, set(profiles))
         for device_id, profile in profiles.items():
+            # few-readings was first seen by the run of November 24
+            first = "2026-11-24" if device_id == "few-readings" else "2026-11-10"
             with self.subTest(device_id=device_id):
-                self.assertEqual("2026-11-24,2026-12-01", profile["dates"])
+                self.assertEqual(f"{first},2026-12-01", profile["dates"])
 
     def test_late_readings_are_classified_and_name_the_profile_used(self):
         self.assertTrue(
@@ -650,7 +691,10 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         )
         self.assertEqual(
             {
-                "2026-11-24": self.detection_facts["rows"] - self.late_second_rows,
+                "2026-11-10": self.detection_facts["rows"]
+                - len(FEW_READINGS)
+                - self.late_second_rows,
+                "2026-11-24": len(FEW_READINGS),
                 "2026-12-01": self.late_second_rows,
             },
             self.detection_facts["rows_by_profile_date"],
@@ -667,7 +711,9 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         rows = self.detection_facts["rows"]
         self.assertEqual(self.rows_before_recompute, self.rows_after_recompute)
         self.assertTrue(
-            self.recompute_result.endswith(f"{rows} rows deleted, {rows} inserted"),
+            self.recompute_result.endswith(
+                f"{rows} rows deleted, {rows + self.too_late_rows} inserted"
+            ),
             self.recompute_result,
         )
         self.assertEqual(["2026-12-01"], self.profile_dates_after_recompute)

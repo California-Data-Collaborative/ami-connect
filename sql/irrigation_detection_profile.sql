@@ -16,11 +16,13 @@
 --   * IRRIGATION_AMOUNT is the detector's row rule as one SQL expression over a reading and its meter's profile. The
 --     daily run, the recompute and the checks below all call it, so they cannot disagree. DETECT_IRRIGATION_V4 is no
 --     longer called; it stays in place for reproducing rows written before this script.
---   * RUN_ALL_IRRIGATION classifies every reading of the last 200 days that has no detection row, instead of a window
+--   * RUN_ALL_IRRIGATION classifies every reading of the last 30 days that has no detection row, instead of a window
 --     behind the newest classified hour, and records on each row the profile date it used and when it was written.
+--     Thirty days is what the post-processor rebuilds leaks and irrigation events over after every load, so the
+--     pipeline has one rule: a reading up to 30 days late is handled by the daily runs, a later one needs a backfill.
 --   * RECOMPUTE_IRRIGATION replaces an agency's detection rows for a range of days in one transaction, with the same
 --     rule and the meter's current profile. It is how history is brought under the rule (the 2026 rebuild) and how
---     readings loaded further back than 200 days get classified.
+--     readings loaded further back than 30 days get classified (followed by the irrigation event backfill).
 --   * IRRIGATION_DISTRICT_OVERRIDES is the list of agencies and their override, in one place. Adding an agency means
 --     replacing that function only.
 --
@@ -35,7 +37,7 @@
 --    the task IRRIGATION_DETECTION_DAILY, so the next morning's run is the first under the new procedure.
 --    Before replacing RUN_ALL_IRRIGATION, build the profiles one agency at a time, smallest first, and note how long
 --    each takes (the daily run then finds them in place):
---      CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES('<org_id>', DATEADD('day', -202, CURRENT_TIMESTAMP()), CURRENT_TIMESTAMP());
+--      CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES('<org_id>', DATEADD('day', -32, CURRENT_TIMESTAMP()), CURRENT_TIMESTAMP());
 -- 4. The checks at the end, the morning after.
 --
 -- Do not run RECOMPUTE_IRRIGATION for an agency while the daily task is running: both write the same table, and the
@@ -260,8 +262,9 @@ END;
 $$;
 
 -- 3e. The daily run, called by the task IRRIGATION_DETECTION_DAILY. Renews the profiles that are due, then classifies
---     every reading of the last 200 days that has no detection row. The 200 days cover the longest scheduled re-pull
---     (Thousand Oaks pulls each day again after 180 days). To keep the daily cost small it first counts readings and
+--     every reading of the last 30 days that has no detection row, the same 30 days the post-processor covers after
+--     every load. Readings that arrive later than that (Thousand Oaks pulls each day again after 180 days) are left to
+--     RECOMPUTE_IRRIGATION, as late leaks are left to the leak backfill. It first counts readings and
 --     detection rows per agency and clock day, and looks for unclassified readings only in the days whose counts
 --     differ. A reading and its detection row are the same hour when their FLOWTIME is equal; the clock TIMESTAMP is
 --     ambiguous in the daylight-saving fall-back hour. Calling it again adds nothing.
@@ -277,10 +280,10 @@ DECLARE
     first_day DATE;
     rows_inserted INTEGER DEFAULT 0;
 BEGIN
-    -- The window is the last 200 clock days counted from today's date in Pacific time. scan_from is an instant two
+    -- The window is the last 30 clock days counted from today's date in Pacific time. scan_from is an instant two
     -- days before it that only narrows the scan of the readings, whatever offset an agency's readings are stored in
-    first_day := DATEADD('day', -200, CONVERT_TIMEZONE('America/Los_Angeles', run_at)::DATE);
-    scan_from := DATEADD('day', -202, run_at);
+    first_day := DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', run_at)::DATE);
+    scan_from := DATEADD('day', -32, run_at);
 
     CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES(NULL::VARCHAR, :scan_from, :run_at);
 
@@ -380,7 +383,7 @@ SELECT COUNT(*) AS rows_checked,
   LEFT JOIN CADC_AMI.AMI_CONNECT.READINGS r
     ON r.ORG_ID = s.SOURCE AND r.DEVICE_ID = s.DEVICE_ID AND r.FLOWTIME = s.FLOWTIME AND r.INTERVAL_VALUE IS NOT NULL;
 
--- 4b. No reading of the last 200 days is left unclassified. One row per agency and clock day whose counts differ.
+-- 4b. No reading of the last 30 days is left unclassified. One row per agency and clock day whose counts differ.
 --     Expected: no row with diff > 0 other than the current day. Rows with diff < 0 are detection rows whose reading
 --     has since lost its value or been removed.
 WITH overrides AS (
@@ -388,13 +391,13 @@ WITH overrides AS (
 ), reading_days AS (
     SELECT r.ORG_ID AS org, r.FLOWTIME::DATE AS clock_day, COUNT(*) AS n
       FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID
-     WHERE r.INTERVAL_VALUE IS NOT NULL AND r.FLOWTIME::DATE >= DATEADD('day', -200, CURRENT_DATE())
+     WHERE r.INTERVAL_VALUE IS NOT NULL AND r.FLOWTIME::DATE >= DATEADD('day', -30, CURRENT_DATE())
        AND r.FLOWTIME < CURRENT_TIMESTAMP()
      GROUP BY 1, 2
 ), detection_days AS (
     SELECT g.SOURCE AS org, g.TIMESTAMP::DATE AS clock_day, COUNT(*) AS n
       FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE
-     WHERE g.TIMESTAMP::DATE >= DATEADD('day', -200, CURRENT_DATE())
+     WHERE g.TIMESTAMP::DATE >= DATEADD('day', -30, CURRENT_DATE())
      GROUP BY 1, 2
 )
 SELECT COALESCE(r.org, d.org) AS org, COALESCE(r.clock_day, d.clock_day) AS clock_day,
