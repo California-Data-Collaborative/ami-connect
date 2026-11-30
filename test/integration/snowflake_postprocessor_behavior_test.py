@@ -83,6 +83,7 @@ SMALL_JUMP = 6.0
 # it takes two runs two weeks apart to classify it, as the daily runs would.
 FIRST_RUN_AT = "2026-11-10 06:00:00 -08:00"
 SECOND_RUN_AT = "2026-11-24 06:00:00 -08:00"
+DAY_AFTER_RUN_AT = "2026-11-25 06:00:00 -08:00"
 NEXT_MONTH_RUN_AT = "2026-12-01 06:00:00 -08:00"
 
 
@@ -187,6 +188,13 @@ TOO_LATE = (
 FEW_READINGS_FROM = datetime.datetime(2026, 11, 22, 0, tzinfo=UTC)
 FEW_READINGS = [1.0, 1.0, 1.0, 1.0, 30.0, 1.0, 1.0, 1.0]
 
+# Readings of quiet (all 0.0) that lose their value before the run of the next month: as many as the readings
+# of late-hours that arrive then, on the same clock day, so that day's count of readings does not change
+NULLED = LATE_SECOND
+# A meter whose only readings are more than two years before the runs: a day in 2024, one hour of watering
+RETIRED_FROM = datetime.datetime(2024, 10, 20, 0, tzinfo=UTC)
+RETIRED = [WATERING if hour == 6 else STEADY for hour in range(24)]
+
 # Detection rows of missing-flowtime whose FLOWTIME the test removes: 150 hours inside the first window,
 # about 2% of that window's detection rows for the org, above the post-processor's 1% guard.
 MISSING_FROM = "2026-10-20 00:00"
@@ -225,6 +233,9 @@ def _fixture_rows():
     for offset, value in enumerate(FEW_READINGS):
         hour = FEW_READINGS_FROM + datetime.timedelta(hours=offset)
         late_first.append(_row("few-readings", PACIFIC, hour, value))
+    for offset, value in enumerate(RETIRED):
+        hour = RETIRED_FROM + datetime.timedelta(hours=offset)
+        on_time.append(_row("retired", UTC, hour, value))
     return on_time, late_first, late_second, too_late
 
 
@@ -414,24 +425,39 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         # Readings that arrive late, for hours two weeks back, and a meter not seen before
         _insert_readings(cursor, late_first)
         cls.late_call_results = [run_daily() for _ in range(2)]
-        # More late readings, some of them for hours more than 30 days back, and a run in the next calendar month
+        # The next day: nothing new to classify; the new meter's thin profile is rebuilt
+        set_run_at(DAY_AFTER_RUN_AT)
+        cls.day_after_call_result = run_daily()
+        # A run in the next calendar month, after more late readings: some for hours more than 30 days back, and
+        # some on a clock day where as many readings of another meter lost their value
         set_run_at(NEXT_MONTH_RUN_AT)
         _insert_readings(cursor, late_second + too_late)
+        cursor.execute(f"""
+            UPDATE READINGS SET INTERVAL_VALUE = NULL
+            WHERE DEVICE_ID = 'quiet'
+              AND FLOWTIME >= '{NULLED[0].strftime("%Y-%m-%d %H:%M")} +00:00'::TIMESTAMP_TZ
+              AND FLOWTIME <= '{NULLED[1].strftime("%Y-%m-%d %H:%M")} +00:00'::TIMESTAMP_TZ
+        """)
+        cls.nulled_rows = cursor.rowcount
         cls.next_month_call_result = run_daily()
         # Facts about the detection rows as the daily runs wrote them, before the recompute replaces them
         # and before missing-flowtime loses some
         cls.detection_facts = cls._detection_facts()
 
-        # The recompute over every fixture day. It writes back the rows of the daily runs, and the hours that
-        # arrived more than 30 days late (late-hours is stored in UTC, so its TIMESTAMP is the UTC clock)
+        # The recompute over every fixture day of 2026. It writes back the rows of the daily runs, adds the hours
+        # that arrived more than 30 days late and drops the rows of the readings that lost their value (late-hours
+        # and quiet are stored in UTC, so their TIMESTAMP is the UTC clock)
         too_late_hours = f"""DEVICE_ID = 'late-hours'
                   AND TIMESTAMP >= '{TOO_LATE[0].strftime("%Y-%m-%d %H:%M")}'
                   AND TIMESTAMP <= '{TOO_LATE[1].strftime("%Y-%m-%d %H:%M")}'"""
+        nulled_hours = f"""DEVICE_ID = 'quiet'
+                  AND TIMESTAMP >= '{NULLED[0].strftime("%Y-%m-%d %H:%M")}'
+                  AND TIMESTAMP <= '{NULLED[1].strftime("%Y-%m-%d %H:%M")}'"""
         fingerprint = f"""
             SELECT COUNT(*),
                    HASH_AGG(DEVICE_ID, FLOWTIME, TIMESTAMP, TOTAL_READING, NON_IRRIGATION_READING, IRRIGATION_READING)
             FROM GLOBAL_IRRIGATION_DETECTION
-            WHERE NOT ({too_late_hours})
+            WHERE NOT ({too_late_hours}) AND NOT ({nulled_hours})
         """
         cls.rows_before_recompute = tuple(cls._query(fingerprint)[0])
         cursor.execute(
@@ -442,12 +468,27 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         cls.too_late_rows_after_recompute = cls._query(
             f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {too_late_hours}"
         )[0][0]
+        cls.nulled_rows_after_recompute = cls._query(
+            f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {nulled_hours}"
+        )[0][0]
         cls.profile_dates_after_recompute = [
             row[0]
             for row in cls._query(
                 "SELECT DISTINCT TO_CHAR(PROFILE_DATE, 'YYYY-MM-DD') FROM GLOBAL_IRRIGATION_DETECTION ORDER BY 1"
             )
         ]
+
+        # The recompute of a range more than two years back, for a meter silent since
+        cursor.execute(
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2024-10-01'::DATE, '2024-11-01'::DATE)"
+        )
+        cls.old_range_recompute_result = cursor.fetchone()[0]
+        cls.retired = tuple(cls._query("""
+                SELECT (SELECT COUNT(*) FROM IRRIGATION_METER_PROFILE
+                        WHERE DEVICE_ID = 'retired' AND HISTORY_START < '2024-10-20'::TIMESTAMP_TZ AND BASELINE = 1.0),
+                       COUNT(*), COUNT_IF(IRRIGATION_READING > 0), MAX(IRRIGATION_READING)
+                FROM GLOBAL_IRRIGATION_DETECTION WHERE DEVICE_ID = 'retired'
+            """)[0])
 
         cursor.execute(f"""
             UPDATE GLOBAL_IRRIGATION_DETECTION SET FLOWTIME = NULL
@@ -600,13 +641,26 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
     def test_procedure_classifies_every_reading_once_and_another_call_adds_nothing(
         self,
     ):
-        # Every reading but the ones that arrived more than 30 days late
+        # A row for every reading of the fixture's 2026 days but the ones that arrived more than 30 days late,
+        # and still a row for each reading that lost its value after it was classified
         self.assertEqual(
-            self.detection_facts["readings"] - self.too_late_rows,
+            self.detection_facts["readings"] - self.too_late_rows + self.nulled_rows,
             self.detection_facts["rows"],
         )
         for result in (self.call_results[1], self.call_results[3]):
             self.assertTrue(result.endswith(": 0 new rows inserted"), self.call_results)
+
+    def test_late_reading_is_classified_on_a_day_whose_count_of_readings_did_not_change(
+        self,
+    ):
+        # On November 12 (UTC clock) 24 readings arrived late while 24 others lost their value
+        self.assertEqual(self.late_second_rows, self.nulled_rows)
+        self.assertTrue(
+            self.next_month_call_result.endswith(
+                f": {self.late_second_rows} new rows inserted"
+            ),
+            self.next_month_call_result,
+        )
 
     def test_readings_more_than_30_days_late_wait_for_the_recompute(self):
         # The run of December 1 wrote the readings of November 12 and left those of October 20
@@ -622,7 +676,8 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         # A daily run sees a meter's profile, the detector DETECT_IRRIGATION_V4 sees its two years at once
         compared, missing_from_one_pass, differing = self.detection_facts["one_pass"]
         self.assertEqual(self.detection_facts["rows"], compared)
-        self.assertEqual(0, missing_from_one_pass)
+        # The detector is not given the readings that lost their value; their rows stay as they were written
+        self.assertEqual(self.nulled_rows, missing_from_one_pass)
         self.assertEqual(0, differing)
 
     def test_small_jumps_are_irrigation_only_when_the_summer_is_above_the_winter(self):
@@ -667,10 +722,17 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         profiles = self.detection_facts["profiles"]
         self.assertEqual(set(METERS) | {"few-readings"}, set(profiles))
         for device_id, profile in profiles.items():
-            # few-readings was first seen by the run of November 24
-            first = "2026-11-24" if device_id == "few-readings" else "2026-11-10"
+            # few-readings was first seen by the run of November 24. Its eight readings make a thin profile,
+            # so the run of the next day rebuilt it; no other meter got a second profile in November.
+            first = (
+                "2026-11-24,2026-11-25" if device_id == "few-readings" else "2026-11-10"
+            )
             with self.subTest(device_id=device_id):
                 self.assertEqual(f"{first},2026-12-01", profile["dates"])
+        self.assertTrue(
+            self.day_after_call_result.endswith(": 0 new rows inserted"),
+            self.day_after_call_result,
+        )
 
     def test_late_readings_are_classified_and_name_the_profile_used(self):
         self.assertTrue(
@@ -712,11 +774,22 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         self.assertEqual(self.rows_before_recompute, self.rows_after_recompute)
         self.assertTrue(
             self.recompute_result.endswith(
-                f"{rows} rows deleted, {rows + self.too_late_rows} inserted"
+                f"{rows} rows deleted, {rows + self.too_late_rows - self.nulled_rows} inserted"
             ),
             self.recompute_result,
         )
+        self.assertEqual(0, self.nulled_rows_after_recompute)
         self.assertEqual(["2026-12-01"], self.profile_dates_after_recompute)
+
+    def test_recompute_of_an_old_range_profiles_a_meter_silent_for_two_years(self):
+        self.assertTrue(
+            self.old_range_recompute_result.endswith(
+                f"0 rows deleted, {len(RETIRED)} inserted"
+            ),
+            self.old_range_recompute_result,
+        )
+        # One profile whose history reaches back to the range, a baseline of 1.0; 24 rows, one hour of 19.0
+        self.assertEqual((1, len(RETIRED), 1, 19.0), self.retired)
 
     def test_recompute_refuses_an_org_outside_the_district_list(self):
         with self.assertRaises(Exception) as raised:
