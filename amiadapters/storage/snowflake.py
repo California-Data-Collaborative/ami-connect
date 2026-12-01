@@ -1047,7 +1047,7 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
                 select * from earlier_rows
             )
             -- global_irrigation_detection.flowtime is the hour's real moment, time zone included
-            -- (written by the detection procedure; see sql/irrigation_detection_flowtime.sql).
+            -- (written by the detection procedure; see sql/irrigation_detection_profile.sql).
             -- timestamp is that moment's clock reading without its offset and only serves as the
             -- table's key. A row without flowtime is a detection row whose reading no longer exists.
             , with_flowtime as

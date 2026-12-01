@@ -1,7 +1,9 @@
 -- The irrigation detection table, CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION: one row per meter and hour, written by the
--- detection procedure (sql/irrigation_detection_flowtime.sql) and read by the post-processor to build irrigation events.
--- Columns as in production on 2026-11-25, plus FLOWTIME from PR #239. TIMESTAMP is the reading's clock time without its
--- offset and is the procedure's merge key; FLOWTIME is the same hour as an instant, time zone included.
+-- detection procedure (sql/irrigation_detection_profile.sql) and read by the post-processor to build irrigation events.
+-- Columns as in production on 2026-11-25, plus FLOWTIME from PR #239, plus PROFILE_DATE. TIMESTAMP is the reading's
+-- clock time without its offset; FLOWTIME is the same hour as an instant, time zone included. PROFILE_DATE names the
+-- meter profile the row was classified with (IRRIGATION_METER_PROFILE); it is empty on rows written before the profile
+-- was introduced.
 -- The behavior test (test/integration/snowflake_postprocessor_behavior_test.py) creates its copy from this file.
 CREATE TABLE IF NOT EXISTS GLOBAL_IRRIGATION_DETECTION (
 	SOURCE VARCHAR(16777216),
@@ -10,5 +12,6 @@ CREATE TABLE IF NOT EXISTS GLOBAL_IRRIGATION_DETECTION (
 	TOTAL_READING FLOAT,
 	NON_IRRIGATION_READING FLOAT,
 	IRRIGATION_READING FLOAT,
-	FLOWTIME TIMESTAMP_TZ(9)
+	FLOWTIME TIMESTAMP_TZ(9),
+	PROFILE_DATE DATE
 );

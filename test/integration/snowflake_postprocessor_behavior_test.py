@@ -2,10 +2,14 @@
 Behavior test for irrigation detection and leak and irrigation event building, on made-up meters.
 
 Loads a few meters' hourly readings into a scratch schema in a separate test database, runs the
-detection procedure from sql/irrigation_detection_flowtime.sql and the post-processor's leak and
-irrigation steps on them, and checks event times and lengths: each hour keeps its real moment
-(UTC-stored and Pacific-stored meters, the daylight-saving fall-back hour), events that cross the
-seam between two post-processor windows stay whole, and leaks are not stacked.
+detection procedures from sql/irrigation_detection_profile.sql and the post-processor's leak and
+irrigation steps on them, and checks:
+- detection: every reading is classified once, readings that arrive late are classified too, each
+  meter is judged against a profile of its last two years (so a daily run, a recompute and a single
+  pass of the detector DETECT_IRRIGATION_V4 over those two years give the same rows), and each hour
+  keeps its real moment (UTC-stored and Pacific-stored meters, the daylight-saving fall-back hour);
+- events: those that cross the seam between two post-processor windows stay whole, and leaks are
+  not stacked.
 
 Runs in GitHub's checks (.github/workflows/snowflake_behavior_tests.yml) as the test user
 AMI_CONNECT_CI_SVC, whose role owns the test database CADC_AMI_CI and can use the production
@@ -69,6 +73,18 @@ SECOND_WINDOW = (
 # So a steady 1.0 CF with 20.0 CF hours classifies the 20.0 hours as irrigation and nothing else.
 STEADY = 1.0
 WATERING = 20.0
+# A jump of 5.0 above the steady 1.0: a spike (it reaches baseline + 3) that stays under the district
+# override (9.0), so it is irrigation only for a meter that passes the seasonal gate, which compares the
+# meter's readings of July and August with those of January and February.
+SMALL_JUMP = 6.0
+
+# The procedures' "now". The test puts these in place of the current time in the SQL, so the 30-day window
+# and the profile's calendar month do not depend on the day the test runs. The fixture is 41 days long, so
+# it takes two runs two weeks apart to classify it, as the daily runs would.
+FIRST_RUN_AT = "2026-11-10 06:00:00 -08:00"
+SECOND_RUN_AT = "2026-11-24 06:00:00 -08:00"
+DAY_AFTER_RUN_AT = "2026-11-25 06:00:00 -08:00"
+NEXT_MONTH_RUN_AT = "2026-12-01 06:00:00 -08:00"
 
 
 def _in(instant, start, end):
@@ -104,6 +120,16 @@ def _irrigates(seam):
     return value
 
 
+def _small_jumps(instant):
+    return SMALL_JUMP if instant.hour == 18 else STEADY
+
+
+def _waters_at_six(instant):
+    return WATERING if instant.hour == 6 else STEADY
+
+
+NEGATIVE_HOUR = datetime.datetime(2026, 10, 20, 3, tzinfo=UTC)
+
 # device id -> (stored offset, value for each UTC hour)
 METERS = {
     "utc-irrigates": (UTC, _irrigates(UTC_SEAM)),
@@ -118,25 +144,99 @@ METERS = {
     ),
     "missing-flowtime": (PACIFIC, _irrigates(PACIFIC_SEAM)),
     "quiet": (UTC, lambda instant: 0.0),
+    # A small jump every day. Whether it is irrigation depends on the meter's summer against its winter,
+    # which come from the SEASONS readings below. gate-fails also has one negative reading.
+    "gate-passes": (PACIFIC, _small_jumps),
+    "gate-fails": (
+        UTC,
+        lambda instant: -1.0 if instant == NEGATIVE_HOUR else _small_jumps(instant),
+    ),
+    "no-winter": (PACIFIC, _small_jumps),
+    "old-summer": (UTC, _small_jumps),
+    # The readings of two of its days arrive after the first runs (LATE_FIRST, LATE_SECOND)
+    "late-hours": (UTC, _waters_at_six),
 }
 
+# Readings from earlier in a meter's history, outside the days the procedure classifies: (year, month,
+# value), twelve hours a day on the 10th to the 14th. They only feed the meter's profile, which is computed
+# from the two years before the run.
+SEASONS = {
+    "gate-passes": [(2025, 7, 2.0), (2026, 1, 1.0)],  # summer twice the winter
+    "gate-fails": [(2025, 7, 2.0), (2026, 1, 2.0)],  # no difference
+    "no-winter": [(2025, 7, 2.0)],  # nothing to compare the summer with
+    # Its only summer is more than two years back, so the profile does not see it
+    "old-summer": [(2023, 7, 2.0), (2026, 1, 1.0)],
+}
+
+# Hours of late-hours that are loaded after the first runs, and after the first run of the next month
+LATE_FIRST = (
+    datetime.datetime(2026, 11, 10, 0, tzinfo=UTC),
+    datetime.datetime(2026, 11, 10, 23, tzinfo=UTC),
+)
+LATE_SECOND = (
+    datetime.datetime(2026, 11, 12, 0, tzinfo=UTC),
+    datetime.datetime(2026, 11, 12, 23, tzinfo=UTC),
+)
+# Hours of late-hours that are loaded only before the run of the next month, when they are more than 30 days
+# old: the daily run leaves them, the recompute classifies them
+TOO_LATE = (
+    datetime.datetime(2026, 10, 20, 0, tzinfo=UTC),
+    datetime.datetime(2026, 10, 20, 5, tzinfo=UTC),
+)
+# A meter first seen with the late readings. Eight readings, so its baseline is their median (1.0), and the
+# 30.0 hour is 29.0 above it.
+FEW_READINGS_FROM = datetime.datetime(2026, 11, 22, 0, tzinfo=UTC)
+FEW_READINGS = [1.0, 1.0, 1.0, 1.0, 30.0, 1.0, 1.0, 1.0]
+
+# Readings of quiet (all 0.0) that lose their value before the run of the next month: as many as the readings
+# of late-hours that arrive then, on the same clock day, so that day's count of readings does not change
+NULLED = LATE_SECOND
+# A meter whose only readings are more than two years before the runs: a day in 2024, one hour of watering
+RETIRED_FROM = datetime.datetime(2024, 10, 20, 0, tzinfo=UTC)
+RETIRED = [WATERING if hour == 6 else STEADY for hour in range(24)]
+
 # Detection rows of missing-flowtime whose FLOWTIME the test removes: 150 hours inside the first window,
-# about 3.5% of that window's detection rows for the org, above the post-processor's 1% guard.
+# about 2% of that window's detection rows for the org, above the post-processor's 1% guard.
 MISSING_FROM = "2026-10-20 00:00"
 MISSING_TO = "2026-10-26 06:00"
 
 
+def _row(device_id, stored_tz, hour, value):
+    return (device_id, hour.astimezone(stored_tz).isoformat(), value)
+
+
 def _fixture_rows():
-    """(device id, the reading's moment as ISO text with its stored offset, interval value) for every hour."""
-    rows = []
+    """
+    (device id, the reading's moment as ISO text with its stored offset, interval value), in four batches:
+    the readings present from the start, those that arrive after the first runs, those that arrive
+    before the run in the next month, and among the last those for hours more than 30 days back.
+    """
+    on_time, late_first, late_second, too_late = [], [], [], []
     hour = FIRST_HOUR
     while hour <= LAST_HOUR:
         for device_id, (stored_tz, value) in METERS.items():
-            rows.append(
-                (device_id, hour.astimezone(stored_tz).isoformat(), value(hour))
-            )
+            batch = on_time
+            if device_id == "late-hours" and _in(hour, *LATE_FIRST):
+                batch = late_first
+            elif device_id == "late-hours" and _in(hour, *LATE_SECOND):
+                batch = late_second
+            elif device_id == "late-hours" and _in(hour, *TOO_LATE):
+                batch = too_late
+            batch.append(_row(device_id, stored_tz, hour, value(hour)))
         hour += datetime.timedelta(hours=1)
-    return rows
+    for device_id, blocks in SEASONS.items():
+        for year, month, value in blocks:
+            for day in range(10, 15):
+                for hour_of_day in range(12):
+                    hour = datetime.datetime(year, month, day, hour_of_day, tzinfo=UTC)
+                    on_time.append(_row(device_id, METERS[device_id][0], hour, value))
+    for offset, value in enumerate(FEW_READINGS):
+        hour = FEW_READINGS_FROM + datetime.timedelta(hours=offset)
+        late_first.append(_row("few-readings", PACIFIC, hour, value))
+    for offset, value in enumerate(RETIRED):
+        hour = RETIRED_FROM + datetime.timedelta(hours=offset)
+        on_time.append(_row("retired", UTC, hour, value))
+    return on_time, late_first, late_second, too_late
 
 
 def _insert_readings(cursor, rows):
@@ -164,45 +264,97 @@ def _read_sql(name):
         return f.read()
 
 
-def _procedure_under_test(qualified_schema):
+RUN_AT_DEFAULT = "DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_TZ;"
+
+
+def _detection_objects(qualified_schema, run_at):
     """
-    The detection procedure from sql/irrigation_detection_flowtime.sql, pointed at the scratch tables
-    and given one district, the test org.
+    The functions and procedures of sql/irrigation_detection_profile.sql, pointed at the scratch tables,
+    given one district (the test org) and run_at in place of the current time.
     """
-    sql = _read_sql("irrigation_detection_flowtime.sql")
-    start = sql.index("CREATE OR REPLACE PROCEDURE")
-    end = sql.index("$$;", start) + len("$$;")
-    procedure = sql[start:end]
-    procedure = procedure.replace(
+    sql = _read_sql("irrigation_detection_profile.sql")
+    statements = re.findall(
+        r"^CREATE OR REPLACE (?:FUNCTION|PROCEDURE) .*?^\$\$;",
+        sql,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    names = [
+        re.match(r"CREATE OR REPLACE \w+ ([\w.]+)", s).group(1) for s in statements
+    ]
+    expected = [
+        "CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES",
+        "CADC_AMI.WAVELET.IRRIGATION_AMOUNT",
+        "CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES",
+        "CADC_AMI.WAVELET.RECOMPUTE_IRRIGATION",
         "CADC_AMI.WAVELET.RUN_ALL_IRRIGATION",
-        f"{qualified_schema}.RUN_ALL_IRRIGATION",
-    )
-    procedure = procedure.replace(
-        "CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION",
-        f"{qualified_schema}.GLOBAL_IRRIGATION_DETECTION",
-    )
-    procedure = procedure.replace(
-        "CADC_AMI.AMI_CONNECT.READINGS", f"{qualified_schema}.READINGS"
-    )
-    procedure, replaced = re.subn(
-        r"(WITH district_overrides AS \()(.*?)(\),\s*\n\s*watermarks AS \()",
-        lambda m: m.group(1)
-        + f"\n            SELECT '{ORG}' AS org, {OVERRIDE}::FLOAT AS override\n        "
-        + m.group(3),
-        procedure,
+    ]
+    if names != expected:
+        raise AssertionError(
+            f"sql/irrigation_detection_profile.sql defines {names}, the test expects {expected}"
+        )
+    # The district list becomes the test org alone
+    statements[0], replaced = re.subn(
+        r"(\nAS\n\$\$\n).*?(\n\$\$;)",
+        lambda m: m.group(1) + f"    SELECT '{ORG}', {OVERRIDE}::FLOAT" + m.group(2),
+        statements[0],
         count=1,
         flags=re.DOTALL,
     )
     if replaced != 1:
         raise AssertionError(
-            "sql/irrigation_detection_flowtime.sql no longer has the lines "
-            "'WITH district_overrides AS (' and '),' + 'watermarks AS (' around the district list"
+            "IRRIGATION_DISTRICT_OVERRIDES no longer has its list between 'AS', '$$' and '$$;'"
         )
-    if "CADC_AMI.WAVELET.DETECT_IRRIGATION_V4" not in procedure:
+    if sum(s.count(RUN_AT_DEFAULT) for s in statements) != 2:
         raise AssertionError(
-            "the procedure no longer calls CADC_AMI.WAVELET.DETECT_IRRIGATION_V4"
+            f"expected '{RUN_AT_DEFAULT}' once in RECOMPUTE_IRRIGATION and once in RUN_ALL_IRRIGATION"
         )
-    return procedure
+    return [
+        s.replace("CADC_AMI.WAVELET.", f"{qualified_schema}.")
+        .replace("CADC_AMI.AMI_CONNECT.READINGS", f"{qualified_schema}.READINGS")
+        .replace(RUN_AT_DEFAULT, f"DEFAULT '{run_at}'::TIMESTAMP_TZ;")
+        for s in statements
+    ]
+
+
+def _shipped_district_list(qualified_schema):
+    """The district list exactly as the SQL file has it, under another name, to see that it compiles."""
+    sql = _read_sql("irrigation_detection_profile.sql")
+    statement = re.search(
+        r"^CREATE OR REPLACE FUNCTION CADC_AMI\.WAVELET\.IRRIGATION_DISTRICT_OVERRIDES\(\).*?^\$\$;",
+        sql,
+        flags=re.DOTALL | re.MULTILINE,
+    ).group(0)
+    return statement.replace(
+        "CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES",
+        f"{qualified_schema}.IRRIGATION_DISTRICT_OVERRIDES_AS_SHIPPED",
+    )
+
+
+def _check_statements(qualified_schema, check_at):
+    """
+    The statements of section 4 of sql/irrigation_detection_profile.sql (the two SETs, then checks 4a to 4e),
+    pointed at the scratch tables, taken at check_at, for the test org over the fixture's 2026 days, every meter.
+    """
+    sql = _read_sql("irrigation_detection_profile.sql")
+    section = re.sub(
+        r"^--.*\n", "", sql[sql.index("-- 4. Checks.") :], flags=re.MULTILINE
+    )
+    statements = [s.strip() for s in section.split(";\n") if s.strip()]
+    now = "CURRENT_TIMESTAMP()::TIMESTAMP_TZ"
+    if len(statements) != 7 or statements[0].count(now) != 1:
+        raise AssertionError(
+            f"section 4 of the SQL file no longer has two SET statements and five checks ({len(statements)} statements)"
+        )
+    statements[0] = statements[0].replace(now, f"'{check_at}'::TIMESTAMP_TZ")
+    return [
+        s.replace("CADC_AMI.WAVELET.", f"{qualified_schema}.")
+        .replace("CADC_AMI.AMI_CONNECT.READINGS", f"{qualified_schema}.READINGS")
+        .replace("'<org_id>'", f"'{ORG}'")
+        .replace("'<from>'", "'2026-10-01'")
+        .replace("'<to>'", "'2026-12-02'")
+        .replace("% 100 = 0", "% 1 = 0")
+        for s in statements
+    ]
 
 
 class _ListHandler(logging.Handler):
@@ -239,8 +391,8 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
                 schema=schema_name,
                 role=settings["ROLE"],
             )
-            # The production procedure runs under America/Los_Angeles; fix it so the watermark
-            # arithmetic is the same on every machine
+            # The production procedure runs under America/Los_Angeles; fix it so date and time
+            # literals in the test mean the same on every machine
             conn.cursor().execute("ALTER SESSION SET TIMEZONE = 'America/Los_Angeles'")
             return conn
 
@@ -262,7 +414,9 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         cursor = cls.conn.cursor()
         cursor.execute(_read_sql("readings.sql"))
         cursor.execute(_read_sql("global_irrigation_detection.sql"))
-        cursor.execute(_procedure_under_test(cls.qualified_schema))
+        cursor.execute(_read_sql("irrigation_meter_profile.sql"))
+        for statement in _detection_objects(cls.qualified_schema, FIRST_RUN_AT):
+            cursor.execute(statement)
 
         cls.sink = SnowflakeStorageSink(
             ORG,
@@ -285,25 +439,122 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             detection_table="global_irrigation_detection",
             readings_table="readings",
         )
-        _insert_readings(cursor, _fixture_rows())
+        on_time, late_first, late_second, too_late = _fixture_rows()
+        cls.late_first_rows = len(late_first)
+        cls.late_second_rows = len(late_second)
+        cls.too_late_rows = len(too_late)
 
-        # The procedure reads from its watermark, the newest stored hour of the org. A seed row makes
-        # the first call start about 15 days before 2026-10-13 23:00 and reach 21 days after it.
-        cursor.execute(f"""
-            INSERT INTO GLOBAL_IRRIGATION_DETECTION
-                (SOURCE, DEVICE_ID, TIMESTAMP, TOTAL_READING, NON_IRRIGATION_READING, IRRIGATION_READING, FLOWTIME)
-            SELECT '{ORG}', 'watermark-seed', '2026-10-13 23:00'::TIMESTAMP_NTZ, 0, 0, 0,
-                   '2026-10-13 23:00 +00:00'::TIMESTAMP_TZ
-        """)
-        cls.call_results = []
-        for _ in range(3):
+        def run_daily():
             cursor.execute(f"CALL {cls.qualified_schema}.RUN_ALL_IRRIGATION()")
-            cls.call_results.append(cursor.fetchone()[0])
-        cursor.execute(
-            "DELETE FROM GLOBAL_IRRIGATION_DETECTION WHERE DEVICE_ID = 'watermark-seed'"
+            return cursor.fetchone()[0]
+
+        def set_run_at(run_at):
+            for statement in _detection_objects(cls.qualified_schema, run_at):
+                cursor.execute(statement)
+
+        # A run classifies the last 30 days and the fixture is 41 days long: a run on November 10 and one on
+        # November 24, each made twice
+        _insert_readings(cursor, on_time)
+        cls.call_results = [run_daily(), run_daily()]
+        set_run_at(SECOND_RUN_AT)
+        cls.call_results += [run_daily(), run_daily()]
+        cls.profiles_after_first_runs = tuple(
+            cls._query(
+                "SELECT COUNT(*), COUNT(DISTINCT DEVICE_ID) FROM IRRIGATION_METER_PROFILE"
+            )[0]
         )
-        # Facts about the detection rows as the procedure wrote them, before missing-flowtime loses some
+        # Readings that arrive late, for hours two weeks back, and a meter not seen before
+        _insert_readings(cursor, late_first)
+        cls.late_call_results = [run_daily() for _ in range(2)]
+        # The next day: nothing new to classify; the new meter's thin profile is rebuilt
+        set_run_at(DAY_AFTER_RUN_AT)
+        cls.day_after_call_result = run_daily()
+        # A run in the next calendar month, after more late readings: some for hours more than 30 days back, and
+        # some on a clock day where as many readings of another meter lost their value
+        set_run_at(NEXT_MONTH_RUN_AT)
+        _insert_readings(cursor, late_second + too_late)
+        cursor.execute(f"""
+            UPDATE READINGS SET INTERVAL_VALUE = NULL
+            WHERE DEVICE_ID = 'quiet'
+              AND FLOWTIME >= '{NULLED[0].strftime("%Y-%m-%d %H:%M")} +00:00'::TIMESTAMP_TZ
+              AND FLOWTIME <= '{NULLED[1].strftime("%Y-%m-%d %H:%M")} +00:00'::TIMESTAMP_TZ
+        """)
+        cls.nulled_rows = cursor.rowcount
+        cls.next_month_call_result = run_daily()
+        # Facts about the detection rows as the daily runs wrote them, before the recompute replaces them
+        # and before missing-flowtime loses some
         cls.detection_facts = cls._detection_facts()
+
+        # The checks of the SQL file, taken at the moment of the last run
+        checks = _check_statements(cls.qualified_schema, NEXT_MONTH_RUN_AT)
+        cursor.execute(checks[0])
+        cursor.execute(checks[1])
+        cls.check_results = [cls._query(check) for check in checks[2:]]
+
+        # The recompute over every fixture day of 2026. It writes back the rows of the daily runs, adds the hours
+        # that arrived more than 30 days late and drops the rows of the readings that lost their value (late-hours
+        # and quiet are stored in UTC, so their TIMESTAMP is the UTC clock)
+        too_late_hours = f"""DEVICE_ID = 'late-hours'
+                  AND TIMESTAMP >= '{TOO_LATE[0].strftime("%Y-%m-%d %H:%M")}'
+                  AND TIMESTAMP <= '{TOO_LATE[1].strftime("%Y-%m-%d %H:%M")}'"""
+        nulled_hours = f"""DEVICE_ID = 'quiet'
+                  AND TIMESTAMP >= '{NULLED[0].strftime("%Y-%m-%d %H:%M")}'
+                  AND TIMESTAMP <= '{NULLED[1].strftime("%Y-%m-%d %H:%M")}'"""
+        fingerprint = f"""
+            SELECT COUNT(*),
+                   HASH_AGG(DEVICE_ID, FLOWTIME, TIMESTAMP, TOTAL_READING, NON_IRRIGATION_READING, IRRIGATION_READING)
+            FROM GLOBAL_IRRIGATION_DETECTION
+            WHERE NOT ({too_late_hours}) AND NOT ({nulled_hours})
+        """
+        cls.rows_before_recompute = tuple(cls._query(fingerprint)[0])
+        # The range holds 24 rows whose reading lost its value: the recompute would remove them, so it asks first
+        cursor.execute(
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2026-10-01'::DATE, '2026-12-02'::DATE, FALSE)"
+        )
+        cls.refused_recompute_result = cursor.fetchone()[0]
+        cls.rows_after_refused_recompute = tuple(cls._query(fingerprint)[0])
+        cls.too_late_rows_after_refused_recompute = cls._query(
+            f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {too_late_hours}"
+        )[0][0]
+        cursor.execute(
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2026-10-01'::DATE, '2026-12-02'::DATE, TRUE)"
+        )
+        cls.recompute_result = cursor.fetchone()[0]
+        cls.rows_after_recompute = tuple(cls._query(fingerprint)[0])
+        cls.too_late_rows_after_recompute = cls._query(
+            f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {too_late_hours}"
+        )[0][0]
+        cls.nulled_rows_after_recompute = cls._query(
+            f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {nulled_hours}"
+        )[0][0]
+        cls.profile_dates_after_recompute = [
+            row[0]
+            for row in cls._query(
+                "SELECT DISTINCT TO_CHAR(PROFILE_DATE, 'YYYY-MM-DD') FROM GLOBAL_IRRIGATION_DETECTION ORDER BY 1"
+            )
+        ]
+
+        # The recompute of a range more than two years back, for a meter silent since. Only that meter gets a
+        # profile, from the two years up to its last reading.
+        profiles_before = cls._query("SELECT COUNT(*) FROM IRRIGATION_METER_PROFILE")[
+            0
+        ][0]
+        cursor.execute(
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2024-10-01'::DATE, '2024-11-01'::DATE, FALSE)"
+        )
+        cls.old_range_recompute_result = cursor.fetchone()[0]
+        cls.profiles_added_by_old_range = (
+            cls._query("SELECT COUNT(*) FROM IRRIGATION_METER_PROFILE")[0][0]
+            - profiles_before
+        )
+        cls.retired = tuple(cls._query("""
+                SELECT (SELECT COUNT(*) FROM IRRIGATION_METER_PROFILE
+                        WHERE DEVICE_ID = 'retired' AND BASELINE = 1.0 AND N_READINGS = 24
+                          AND HISTORY_START = '2022-10-20 23:00 +00:00'::TIMESTAMP_TZ),
+                       COUNT(*), COUNT_IF(IRRIGATION_READING > 0), MAX(IRRIGATION_READING)
+                FROM GLOBAL_IRRIGATION_DETECTION WHERE DEVICE_ID = 'retired'
+            """)[0])
+
         cursor.execute(f"""
             UPDATE GLOBAL_IRRIGATION_DETECTION SET FLOWTIME = NULL
             WHERE DEVICE_ID = 'missing-flowtime'
@@ -331,6 +582,88 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         cls.second_window_errors = handler.messages
         cls.sink.exec_leak_detection("behavior-test", *SECOND_WINDOW)
 
+        # --- The procedures' error paths, last: they change the detection table and replace a procedure.
+        cursor.execute(_shipped_district_list(cls.qualified_schema))
+        cls.shipped_districts = tuple(
+            cls._query(
+                "SELECT COUNT(*), COUNT(DISTINCT ORG), MIN(OVERRIDE), MAX(OVERRIDE) "
+                "FROM TABLE(IRRIGATION_DISTRICT_OVERRIDES_AS_SHIPPED())"
+            )[0]
+        )
+
+        def detection_rows():
+            return cls._query("SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION")[0][0]
+
+        def replace_profile_renewal(statement):
+            cursor.execute(f"""
+                CREATE OR REPLACE PROCEDURE {cls.qualified_schema}.REFRESH_IRRIGATION_PROFILES(
+                    ONLY_ORG VARCHAR, ACTIVE_SINCE TIMESTAMP_TZ, RUN_AT TIMESTAMP_TZ)
+                RETURNS VARCHAR
+                LANGUAGE SQL
+                EXECUTE AS OWNER
+                AS
+                $$
+                DECLARE
+                    number_ FLOAT;
+                BEGIN
+                    {statement}
+                    RETURN 'replaced for the test';
+                END;
+                $$
+            """)
+
+        def error_of(call):
+            try:
+                cursor.execute(call)
+            except Exception as error:
+                return str(error)
+            return None
+
+        # 1. The renewal of the profiles fails: the run still writes its rows, then fails with the renewal's error
+        replace_profile_renewal("number_ := 1 / 0;")
+        after_the_last_hour = [
+            _row("late-hours", UTC, LAST_HOUR + datetime.timedelta(hours=n), STEADY)
+            for n in (1, 2, 3)
+        ]
+        _insert_readings(cursor, after_the_last_hour)
+        before = detection_rows()
+        cls.failed_renewal_error = error_of(
+            f"CALL {cls.qualified_schema}.RUN_ALL_IRRIGATION()"
+        )
+        cls.rows_written_despite_failed_renewal = detection_rows() - before
+
+        # 2. A recompute whose range holds a meter that gets no profile: nothing changes and the call fails
+        replace_profile_renewal("number_ := 1;")
+        _insert_readings(
+            cursor,
+            [
+                _row(
+                    "no-profile",
+                    UTC,
+                    datetime.datetime(2024, 3, 5, n, tzinfo=UTC),
+                    STEADY,
+                )
+                for n in (0, 1)
+            ],
+        )
+        before = detection_rows()
+        cls.no_profile_error = error_of(
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2024-03-01'::DATE, '2024-04-01'::DATE, FALSE)"
+        )
+        cls.rows_changed_by_failed_recompute = detection_rows() - before
+        set_run_at(NEXT_MONTH_RUN_AT)  # the procedures of the SQL file again
+
+        # 3. More than 1 percent of the window's rows have no FLOWTIME: the daily run writes nothing and fails
+        cursor.execute("""
+            UPDATE GLOBAL_IRRIGATION_DETECTION SET FLOWTIME = NULL
+            WHERE DEVICE_ID = 'utc-irrigates' AND TIMESTAMP >= '2026-11-05'
+        """)
+        before = detection_rows()
+        cls.flowtime_guard_error = error_of(
+            f"CALL {cls.qualified_schema}.RUN_ALL_IRRIGATION()"
+        )
+        cls.rows_written_by_refused_run = detection_rows() - before
+
     @classmethod
     def _query(cls, sql):
         cursor = cls.conn.cursor()
@@ -343,9 +676,74 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             "rows": cls._query("SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION")[0][
                 0
             ],
+            # The season readings of 2023, 2025 and January 2026 are far outside the 30 days a run classifies
             "readings": cls._query(
-                "SELECT COUNT(*) FROM READINGS WHERE INTERVAL_VALUE IS NOT NULL"
+                "SELECT COUNT(*) FROM READINGS WHERE INTERVAL_VALUE IS NOT NULL AND FLOWTIME >= '2026-10-01'"
             )[0][0],
+            # The stored rows against one pass of the detector over each meter's last two years of readings
+            "one_pass": tuple(cls._query(f"""
+                WITH fed AS (
+                    SELECT ORG_ID, DEVICE_ID, FLOWTIME, INTERVAL_VALUE,
+                           MONTH(CONVERT_TIMEZONE('America/Los_Angeles', FLOWTIME)) AS MONTH_NUM,
+                           HOUR(CONVERT_TIMEZONE('America/Los_Angeles', FLOWTIME)) AS HOUR_NUM
+                    FROM READINGS
+                    WHERE INTERVAL_VALUE IS NOT NULL AND FLOWTIME >= '2024-12-01'
+                ), one_pass AS (
+                    SELECT res.DEVICE_ID, res.TIMESTAMP AS FLOWTIME, res.TOTAL_READING,
+                           res.NON_IRRIGATION_READING, res.IRRIGATION_READING
+                    FROM fed,
+                         TABLE(CADC_AMI.WAVELET.DETECT_IRRIGATION_V4(
+                                 fed.DEVICE_ID, fed.FLOWTIME, fed.INTERVAL_VALUE,
+                                 fed.MONTH_NUM, fed.HOUR_NUM, {OVERRIDE}::FLOAT
+                               ) OVER (PARTITION BY fed.ORG_ID, fed.DEVICE_ID)) res
+                )
+                SELECT COUNT(*),
+                       COUNT_IF(o.DEVICE_ID IS NULL),
+                       COUNT_IF(ABS(d.TOTAL_READING - o.TOTAL_READING) > 0.00005
+                                OR ABS(d.NON_IRRIGATION_READING - o.NON_IRRIGATION_READING) > 0.00005
+                                OR ABS(d.IRRIGATION_READING - o.IRRIGATION_READING) > 0.00005)
+                FROM GLOBAL_IRRIGATION_DETECTION d
+                LEFT JOIN one_pass o ON o.DEVICE_ID = d.DEVICE_ID AND o.FLOWTIME = d.FLOWTIME
+            """)[0]),
+            "profiles": {
+                row[0]: {
+                    "dates": row[1],
+                    "passes_gate": row[2],
+                    "baseline": row[3],
+                    "n_nonzero": row[4],
+                    "n_winter": row[5],
+                    "n_summer": row[6],
+                }
+                for row in cls._query("""
+                    SELECT DEVICE_ID,
+                           LISTAGG(TO_CHAR(PROFILE_DATE, 'YYYY-MM-DD'), ',') WITHIN GROUP (ORDER BY PROFILE_DATE),
+                           MAX_BY(PASSES_GATE, PROFILE_DATE), MAX_BY(BASELINE, PROFILE_DATE),
+                           MAX_BY(N_NONZERO, PROFILE_DATE), MAX_BY(N_WINTER, PROFILE_DATE),
+                           MAX_BY(N_SUMMER, PROFILE_DATE)
+                    FROM IRRIGATION_METER_PROFILE
+                    GROUP BY 1
+                """)
+            },
+            "rows_by_profile_date": dict(cls._query("""
+                    SELECT TO_CHAR(PROFILE_DATE, 'YYYY-MM-DD'), COUNT(*)
+                    FROM GLOBAL_IRRIGATION_DETECTION GROUP BY 1
+                """)),
+            # per device: irrigating hours, their smallest and largest irrigation amount
+            "irrigation_amounts": {
+                row[0]: (row[1], row[2], row[3]) for row in cls._query("""
+                    SELECT DEVICE_ID, COUNT_IF(IRRIGATION_READING > 0),
+                           MIN(IFF(IRRIGATION_READING > 0, IRRIGATION_READING, NULL)), MAX(IRRIGATION_READING)
+                    FROM GLOBAL_IRRIGATION_DETECTION
+                    WHERE DEVICE_ID IN ('gate-passes', 'gate-fails', 'no-winter', 'old-summer', 'few-readings')
+                    GROUP BY 1
+                """)
+            },
+            "negative_hour": tuple(cls._query(f"""
+                SELECT TOTAL_READING, NON_IRRIGATION_READING, IRRIGATION_READING
+                FROM GLOBAL_IRRIGATION_DETECTION
+                WHERE DEVICE_ID = 'gate-fails'
+                  AND FLOWTIME = '{NEGATIVE_HOUR.strftime("%Y-%m-%d %H:%M")} +00:00'::TIMESTAMP_TZ
+            """)[0]),
             "clocks_disagree": cls._query("""
                 SELECT COUNT_IF(FLOWTIME IS NULL OR FLOWTIME::TIMESTAMP_NTZ <> TIMESTAMP)
                 FROM GLOBAL_IRRIGATION_DETECTION
@@ -387,13 +785,218 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
 
     # --- detection ---
 
-    def test_procedure_classifies_every_reading_once_and_a_third_call_adds_nothing(
+    def test_procedure_classifies_every_reading_once_and_another_call_adds_nothing(
         self,
     ):
-        self.assertEqual(self.detection_facts["readings"], self.detection_facts["rows"])
-        self.assertTrue(
-            self.call_results[2].endswith(": 0 new rows inserted"), self.call_results
+        # A row for every reading of the fixture's 2026 days but the ones that arrived more than 30 days late,
+        # and still a row for each reading that lost its value after it was classified
+        self.assertEqual(
+            self.detection_facts["readings"] - self.too_late_rows + self.nulled_rows,
+            self.detection_facts["rows"],
         )
+        for result in (self.call_results[1], self.call_results[3]):
+            self.assertTrue(result.endswith(": 0 new rows inserted"), self.call_results)
+
+    def test_late_reading_is_classified_on_a_day_whose_count_of_readings_did_not_change(
+        self,
+    ):
+        # On November 12 (UTC clock) 24 readings arrived late while 24 others lost their value
+        self.assertEqual(self.late_second_rows, self.nulled_rows)
+        self.assertTrue(
+            self.next_month_call_result.endswith(
+                f": {self.late_second_rows} new rows inserted"
+            ),
+            self.next_month_call_result,
+        )
+
+    def test_readings_more_than_30_days_late_wait_for_the_recompute(self):
+        # The run of December 1 wrote the readings of November 12 and left those of October 20
+        self.assertTrue(
+            self.next_month_call_result.endswith(
+                f": {self.late_second_rows} new rows inserted"
+            ),
+            self.next_month_call_result,
+        )
+        self.assertEqual(self.too_late_rows, self.too_late_rows_after_recompute)
+
+    def test_rows_equal_one_pass_of_the_detector_over_each_meters_history(self):
+        # A daily run sees a meter's profile, the detector DETECT_IRRIGATION_V4 sees its two years at once
+        compared, missing_from_one_pass, differing = self.detection_facts["one_pass"]
+        self.assertEqual(self.detection_facts["rows"], compared)
+        # The detector is not given the readings that lost their value; their rows stay as they were written
+        self.assertEqual(self.nulled_rows, missing_from_one_pass)
+        self.assertEqual(0, differing)
+
+    def test_small_jumps_are_irrigation_only_when_the_summer_is_above_the_winter(self):
+        amounts = self.detection_facts["irrigation_amounts"]
+        # One small jump a day on the fixture's 41 days, 5.0 above the baseline of 1.0
+        self.assertEqual((41, 5.0, 5.0), amounts["gate-passes"])
+        self.assertEqual((41, 5.0, 5.0), amounts["no-winter"])
+        self.assertEqual((0, None, 0.0), amounts["gate-fails"])
+        self.assertEqual((0, None, 0.0), amounts["old-summer"])
+
+    def test_profiles_hold_the_figures_of_the_meters_history(self):
+        profiles = self.detection_facts["profiles"]
+        for device_id, passes, n_winter, n_summer in (
+            ("gate-passes", True, 60, 60),
+            ("gate-fails", False, 60, 60),
+            ("no-winter", True, 0, 60),
+            # The summer of 2023 is outside the profile's two years
+            ("old-summer", False, 60, 0),
+            ("quiet", False, 0, 0),
+        ):
+            with self.subTest(device_id=device_id):
+                profile = profiles[device_id]
+                self.assertEqual(
+                    (passes, n_winter, n_summer),
+                    (profile["passes_gate"], profile["n_winter"], profile["n_summer"]),
+                )
+        # Ten or fewer non-zero readings: the baseline is their median
+        self.assertEqual(
+            (8, 1.0),
+            (
+                profiles["few-readings"]["n_nonzero"],
+                profiles["few-readings"]["baseline"],
+            ),
+        )
+        self.assertEqual(
+            (0, 0.0), (profiles["quiet"]["n_nonzero"], profiles["quiet"]["baseline"])
+        )
+
+    def test_one_profile_per_meter_and_calendar_month(self):
+        # Four runs in November on the meters that had readings: one profile each
+        self.assertEqual((len(METERS), len(METERS)), self.profiles_after_first_runs)
+        profiles = self.detection_facts["profiles"]
+        self.assertEqual(set(METERS) | {"few-readings"}, set(profiles))
+        for device_id, profile in profiles.items():
+            # few-readings was first seen by the run of November 24. Its eight readings make a thin profile,
+            # so the run of the next day rebuilt it; no other meter got a second profile in November.
+            first = (
+                "2026-11-24,2026-11-25" if device_id == "few-readings" else "2026-11-10"
+            )
+            with self.subTest(device_id=device_id):
+                self.assertEqual(f"{first},2026-12-01", profile["dates"])
+        self.assertTrue(
+            self.day_after_call_result.endswith(": 0 new rows inserted"),
+            self.day_after_call_result,
+        )
+
+    def test_late_readings_are_classified_and_name_the_profile_used(self):
+        self.assertTrue(
+            self.late_call_results[0].endswith(
+                f": {self.late_first_rows} new rows inserted"
+            ),
+            self.late_call_results,
+        )
+        self.assertTrue(
+            self.late_call_results[1].endswith(": 0 new rows inserted"),
+            self.late_call_results,
+        )
+        self.assertTrue(
+            self.next_month_call_result.endswith(
+                f": {self.late_second_rows} new rows inserted"
+            ),
+            self.next_month_call_result,
+        )
+        self.assertEqual(
+            {
+                "2026-11-10": self.detection_facts["rows"]
+                - len(FEW_READINGS)
+                - self.late_second_rows,
+                "2026-11-24": len(FEW_READINGS),
+                "2026-12-01": self.late_second_rows,
+            },
+            self.detection_facts["rows_by_profile_date"],
+        )
+        # The meter first seen late: one hour of irrigation, 29.0 above the median of its eight readings
+        self.assertEqual(
+            (1, 29.0, 29.0), self.detection_facts["irrigation_amounts"]["few-readings"]
+        )
+
+    def test_negative_reading_counts_as_zero(self):
+        self.assertEqual((0.0, 0.0, 0.0), self.detection_facts["negative_hour"])
+
+    def test_recompute_removes_rows_without_a_reading_only_when_allowed(self):
+        self.assertEqual(
+            f"NOTHING CHANGED for {ORG}: {self.nulled_rows} detection rows of the range would be removed "
+            f"(0 without FLOWTIME, {self.nulled_rows} whose reading has lost its value, 0 whose reading is gone); "
+            "call again with ALLOW_REMOVAL TRUE to remove them",
+            self.refused_recompute_result,
+        )
+        self.assertEqual(self.rows_before_recompute, self.rows_after_refused_recompute)
+        self.assertEqual(0, self.too_late_rows_after_refused_recompute)
+
+    def test_recompute_writes_back_the_rows_of_the_daily_runs(self):
+        rows = self.detection_facts["rows"]
+        self.assertEqual(self.rows_before_recompute, self.rows_after_recompute)
+        self.assertTrue(
+            self.recompute_result.endswith(
+                f"{rows} rows deleted, {rows + self.too_late_rows - self.nulled_rows} inserted"
+            ),
+            self.recompute_result,
+        )
+        self.assertEqual(0, self.nulled_rows_after_recompute)
+        self.assertEqual(["2026-12-01"], self.profile_dates_after_recompute)
+
+    def test_recompute_of_an_old_range_profiles_a_meter_silent_for_two_years(self):
+        self.assertTrue(
+            self.old_range_recompute_result.endswith(
+                f"0 rows deleted, {len(RETIRED)} inserted"
+            ),
+            self.old_range_recompute_result,
+        )
+        # One profile, from the two years up to its last reading, a baseline of 1.0; 24 rows, one hour of 19.0
+        self.assertEqual((1, len(RETIRED), 1, 19.0), self.retired)
+        self.assertEqual(1, self.profiles_added_by_old_range)
+
+    def test_checks_of_the_sql_file_on_the_daily_runs(self):
+        rows = self.detection_facts["rows"]
+        recomputed, unclassified, too_old, with_instant, without_flowtime = (
+            self.check_results
+        )
+        # 4a: every row is reproduced; the rows of the readings that lost their value are counted apart
+        checked, no_profile, reading_changed, differing, irrigating = recomputed[0]
+        self.assertEqual(
+            (rows, 0, self.nulled_rows, 0),
+            (checked, no_profile, reading_changed, differing),
+        )
+        self.assertGreater(irrigating, 0)
+        # 4b: nothing of the window is left unclassified right after a run
+        self.assertEqual([], unclassified)
+        # 4c: the hours that arrived more than 30 days late are listed
+        self.assertEqual(
+            [(ORG, TOO_LATE[0].date(), self.too_late_rows)],
+            [tuple(row) for row in too_old],
+        )
+        # 4d and 4e: every row carries its instant
+        self.assertEqual([(ORG, rows, 0)], [tuple(row) for row in with_instant])
+        self.assertEqual([0], [row[2] for row in without_flowtime])
+
+    def test_district_list_as_shipped(self):
+        # Eight agencies; Long Beach has the lowest override and Roseville the highest
+        self.assertEqual((8, 8, 9.0, 25.0), self.shipped_districts)
+
+    def test_failed_profile_renewal_still_writes_the_rows_and_then_fails_the_run(self):
+        self.assertIsNotNone(self.failed_renewal_error)
+        self.assertIn("ivision by zero", self.failed_renewal_error)
+        self.assertEqual(3, self.rows_written_despite_failed_renewal)
+
+    def test_recompute_changes_nothing_when_a_meter_of_the_range_has_no_profile(self):
+        self.assertIsNotNone(self.no_profile_error)
+        self.assertIn("have no profile", self.no_profile_error)
+        self.assertEqual(0, self.rows_changed_by_failed_recompute)
+
+    def test_daily_run_writes_nothing_while_rows_of_its_window_have_no_flowtime(self):
+        self.assertIsNotNone(self.flowtime_guard_error)
+        self.assertIn("have no FLOWTIME", self.flowtime_guard_error)
+        self.assertEqual(0, self.rows_written_by_refused_run)
+
+    def test_recompute_refuses_an_org_outside_the_district_list(self):
+        with self.assertRaises(Exception) as raised:
+            self._query(
+                f"CALL {self.qualified_schema}.RECOMPUTE_IRRIGATION('cadc_not_listed', '2026-10-01'::DATE, '2026-12-02'::DATE, FALSE)"
+            )
+        self.assertIn("not listed", str(raised.exception))
 
     def test_detection_rows_carry_the_readings_instant(self):
         # FLOWTIME is the reading's own instant, and TIMESTAMP is that instant's clock in its own offset
