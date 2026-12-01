@@ -316,6 +316,47 @@ def _detection_objects(qualified_schema, run_at):
     ]
 
 
+def _shipped_district_list(qualified_schema):
+    """The district list exactly as the SQL file has it, under another name, to see that it compiles."""
+    sql = _read_sql("irrigation_detection_profile.sql")
+    statement = re.search(
+        r"^CREATE OR REPLACE FUNCTION CADC_AMI\.WAVELET\.IRRIGATION_DISTRICT_OVERRIDES\(\).*?^\$\$;",
+        sql,
+        flags=re.DOTALL | re.MULTILINE,
+    ).group(0)
+    return statement.replace(
+        "CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES",
+        f"{qualified_schema}.IRRIGATION_DISTRICT_OVERRIDES_AS_SHIPPED",
+    )
+
+
+def _check_statements(qualified_schema, check_at):
+    """
+    The statements of section 4 of sql/irrigation_detection_profile.sql (the two SETs, then checks 4a to 4e),
+    pointed at the scratch tables, taken at check_at, for the test org over the fixture's 2026 days, every meter.
+    """
+    sql = _read_sql("irrigation_detection_profile.sql")
+    section = re.sub(
+        r"^--.*\n", "", sql[sql.index("-- 4. Checks.") :], flags=re.MULTILINE
+    )
+    statements = [s.strip() for s in section.split(";\n") if s.strip()]
+    now = "CURRENT_TIMESTAMP()::TIMESTAMP_TZ"
+    if len(statements) != 7 or statements[0].count(now) != 1:
+        raise AssertionError(
+            f"section 4 of the SQL file no longer has two SET statements and five checks ({len(statements)} statements)"
+        )
+    statements[0] = statements[0].replace(now, f"'{check_at}'::TIMESTAMP_TZ")
+    return [
+        s.replace("CADC_AMI.WAVELET.", f"{qualified_schema}.")
+        .replace("CADC_AMI.AMI_CONNECT.READINGS", f"{qualified_schema}.READINGS")
+        .replace("'<org_id>'", f"'{ORG}'")
+        .replace("'<from>'", "'2026-10-01'")
+        .replace("'<to>'", "'2026-12-02'")
+        .replace("% 100 = 0", "% 1 = 0")
+        for s in statements
+    ]
+
+
 class _ListHandler(logging.Handler):
     def __init__(self):
         super().__init__(level=logging.ERROR)
@@ -444,6 +485,12 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         # and before missing-flowtime loses some
         cls.detection_facts = cls._detection_facts()
 
+        # The checks of the SQL file, taken at the moment of the last run
+        checks = _check_statements(cls.qualified_schema, NEXT_MONTH_RUN_AT)
+        cursor.execute(checks[0])
+        cursor.execute(checks[1])
+        cls.check_results = [cls._query(check) for check in checks[2:]]
+
         # The recompute over every fixture day of 2026. It writes back the rows of the daily runs, adds the hours
         # that arrived more than 30 days late and drops the rows of the readings that lost their value (late-hours
         # and quiet are stored in UTC, so their TIMESTAMP is the UTC clock)
@@ -534,6 +581,88 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             snowflake_logger.removeHandler(handler)
         cls.second_window_errors = handler.messages
         cls.sink.exec_leak_detection("behavior-test", *SECOND_WINDOW)
+
+        # --- The procedures' error paths, last: they change the detection table and replace a procedure.
+        cursor.execute(_shipped_district_list(cls.qualified_schema))
+        cls.shipped_districts = tuple(
+            cls._query(
+                "SELECT COUNT(*), COUNT(DISTINCT ORG), MIN(OVERRIDE), MAX(OVERRIDE) "
+                "FROM TABLE(IRRIGATION_DISTRICT_OVERRIDES_AS_SHIPPED())"
+            )[0]
+        )
+
+        def detection_rows():
+            return cls._query("SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION")[0][0]
+
+        def replace_profile_renewal(statement):
+            cursor.execute(f"""
+                CREATE OR REPLACE PROCEDURE {cls.qualified_schema}.REFRESH_IRRIGATION_PROFILES(
+                    ONLY_ORG VARCHAR, ACTIVE_SINCE TIMESTAMP_TZ, RUN_AT TIMESTAMP_TZ)
+                RETURNS VARCHAR
+                LANGUAGE SQL
+                EXECUTE AS OWNER
+                AS
+                $$
+                DECLARE
+                    number_ FLOAT;
+                BEGIN
+                    {statement}
+                    RETURN 'replaced for the test';
+                END;
+                $$
+            """)
+
+        def error_of(call):
+            try:
+                cursor.execute(call)
+            except Exception as error:
+                return str(error)
+            return None
+
+        # 1. The renewal of the profiles fails: the run still writes its rows, then fails with the renewal's error
+        replace_profile_renewal("number_ := 1 / 0;")
+        after_the_last_hour = [
+            _row("late-hours", UTC, LAST_HOUR + datetime.timedelta(hours=n), STEADY)
+            for n in (1, 2, 3)
+        ]
+        _insert_readings(cursor, after_the_last_hour)
+        before = detection_rows()
+        cls.failed_renewal_error = error_of(
+            f"CALL {cls.qualified_schema}.RUN_ALL_IRRIGATION()"
+        )
+        cls.rows_written_despite_failed_renewal = detection_rows() - before
+
+        # 2. A recompute whose range holds a meter that gets no profile: nothing changes and the call fails
+        replace_profile_renewal("number_ := 1;")
+        _insert_readings(
+            cursor,
+            [
+                _row(
+                    "no-profile",
+                    UTC,
+                    datetime.datetime(2024, 3, 5, n, tzinfo=UTC),
+                    STEADY,
+                )
+                for n in (0, 1)
+            ],
+        )
+        before = detection_rows()
+        cls.no_profile_error = error_of(
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2024-03-01'::DATE, '2024-04-01'::DATE, FALSE)"
+        )
+        cls.rows_changed_by_failed_recompute = detection_rows() - before
+        set_run_at(NEXT_MONTH_RUN_AT)  # the procedures of the SQL file again
+
+        # 3. More than 1 percent of the window's rows have no FLOWTIME: the daily run writes nothing and fails
+        cursor.execute("""
+            UPDATE GLOBAL_IRRIGATION_DETECTION SET FLOWTIME = NULL
+            WHERE DEVICE_ID = 'utc-irrigates' AND TIMESTAMP >= '2026-11-05'
+        """)
+        before = detection_rows()
+        cls.flowtime_guard_error = error_of(
+            f"CALL {cls.qualified_schema}.RUN_ALL_IRRIGATION()"
+        )
+        cls.rows_written_by_refused_run = detection_rows() - before
 
     @classmethod
     def _query(cls, sql):
@@ -789,8 +918,9 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
 
     def test_recompute_removes_rows_without_a_reading_only_when_allowed(self):
         self.assertEqual(
-            f"NOTHING CHANGED for {ORG}: {self.nulled_rows} detection rows of the range have no reading with a value "
-            "and would be removed; call again with ALLOW_REMOVAL TRUE to remove them",
+            f"NOTHING CHANGED for {ORG}: {self.nulled_rows} detection rows of the range would be removed "
+            f"(0 without FLOWTIME, {self.nulled_rows} whose reading has lost its value, 0 whose reading is gone); "
+            "call again with ALLOW_REMOVAL TRUE to remove them",
             self.refused_recompute_result,
         )
         self.assertEqual(self.rows_before_recompute, self.rows_after_refused_recompute)
@@ -818,6 +948,48 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         # One profile, from the two years up to its last reading, a baseline of 1.0; 24 rows, one hour of 19.0
         self.assertEqual((1, len(RETIRED), 1, 19.0), self.retired)
         self.assertEqual(1, self.profiles_added_by_old_range)
+
+    def test_checks_of_the_sql_file_on_the_daily_runs(self):
+        rows = self.detection_facts["rows"]
+        recomputed, unclassified, too_old, with_instant, without_flowtime = (
+            self.check_results
+        )
+        # 4a: every row is reproduced; the rows of the readings that lost their value are counted apart
+        checked, no_profile, reading_changed, differing, irrigating = recomputed[0]
+        self.assertEqual(
+            (rows, 0, self.nulled_rows, 0),
+            (checked, no_profile, reading_changed, differing),
+        )
+        self.assertGreater(irrigating, 0)
+        # 4b: nothing of the window is left unclassified right after a run
+        self.assertEqual([], unclassified)
+        # 4c: the hours that arrived more than 30 days late are listed
+        self.assertEqual(
+            [(ORG, TOO_LATE[0].date(), self.too_late_rows)],
+            [tuple(row) for row in too_old],
+        )
+        # 4d and 4e: every row carries its instant
+        self.assertEqual([(ORG, rows, 0)], [tuple(row) for row in with_instant])
+        self.assertEqual([0], [row[2] for row in without_flowtime])
+
+    def test_district_list_as_shipped(self):
+        # Eight agencies; Long Beach has the lowest override and Roseville the highest
+        self.assertEqual((8, 8, 9.0, 25.0), self.shipped_districts)
+
+    def test_failed_profile_renewal_still_writes_the_rows_and_then_fails_the_run(self):
+        self.assertIsNotNone(self.failed_renewal_error)
+        self.assertIn("ivision by zero", self.failed_renewal_error)
+        self.assertEqual(3, self.rows_written_despite_failed_renewal)
+
+    def test_recompute_changes_nothing_when_a_meter_of_the_range_has_no_profile(self):
+        self.assertIsNotNone(self.no_profile_error)
+        self.assertIn("have no profile", self.no_profile_error)
+        self.assertEqual(0, self.rows_changed_by_failed_recompute)
+
+    def test_daily_run_writes_nothing_while_rows_of_its_window_have_no_flowtime(self):
+        self.assertIsNotNone(self.flowtime_guard_error)
+        self.assertIn("have no FLOWTIME", self.flowtime_guard_error)
+        self.assertEqual(0, self.rows_written_by_refused_run)
 
     def test_recompute_refuses_an_org_outside_the_district_list(self):
         with self.assertRaises(Exception) as raised:

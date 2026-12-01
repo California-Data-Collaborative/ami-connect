@@ -93,19 +93,23 @@ ALTER TABLE CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION ADD COLUMN IF NOT EXIST
 -- 3. Backfill existing rows, one agency at a time, smallest first (MEDIUM warehouse). Long Beach and Moulton Niguel
 --    go one calendar year per statement: add AND g.TIMESTAMP >= '<year>-01-01' AND g.TIMESTAMP < '<year+1>-01-01' to
 --    the inner query and the same on t. The reading with the same clock time gives the instant; the DST fall-back hour
---    has two such readings, the earlier one is taken. Re-runnable: only rows still NULL are touched.
-UPDATE CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION t
-   SET FLOWTIME = s.FLOWTIME
-  FROM (
-        SELECT g.SOURCE, g.DEVICE_ID, g.TIMESTAMP, r.FLOWTIME
-          FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g
-          JOIN CADC_AMI.AMI_CONNECT.READINGS r
-            ON r.ORG_ID = g.SOURCE AND r.DEVICE_ID = g.DEVICE_ID AND r.FLOWTIME::TIMESTAMP_NTZ = g.TIMESTAMP
-         WHERE g.SOURCE = '<org_id>' AND g.FLOWTIME IS NULL AND r.ORG_ID = '<org_id>'
-        QUALIFY ROW_NUMBER() OVER (PARTITION BY g.SOURCE, g.DEVICE_ID, g.TIMESTAMP ORDER BY r.FLOWTIME) = 1
-       ) s
- WHERE t.SOURCE = s.SOURCE AND t.DEVICE_ID = s.DEVICE_ID AND t.TIMESTAMP = s.TIMESTAMP AND t.SOURCE = '<org_id>'
-   AND t.FLOWTIME IS NULL;
+--    has two such readings, the earlier one is taken.
+--    It ran for every agency on 2026-11-30 and is commented out: do not run it once the procedure of
+--    sql/irrigation_detection_profile.sql is live. That procedure writes a new row for a reading that comes back
+--    after its old row was left without FLOWTIME, and filling the old row as well would leave the hour twice. Rows
+--    still without FLOWTIME are removed by RECOMPUTE_IRRIGATION with ALLOW_REMOVAL.
+-- UPDATE CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION t
+--    SET FLOWTIME = s.FLOWTIME
+--   FROM (
+--         SELECT g.SOURCE, g.DEVICE_ID, g.TIMESTAMP, r.FLOWTIME
+--           FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g
+--           JOIN CADC_AMI.AMI_CONNECT.READINGS r
+--             ON r.ORG_ID = g.SOURCE AND r.DEVICE_ID = g.DEVICE_ID AND r.FLOWTIME::TIMESTAMP_NTZ = g.TIMESTAMP
+--          WHERE g.SOURCE = '<org_id>' AND g.FLOWTIME IS NULL AND r.ORG_ID = '<org_id>'
+--         QUALIFY ROW_NUMBER() OVER (PARTITION BY g.SOURCE, g.DEVICE_ID, g.TIMESTAMP ORDER BY r.FLOWTIME) = 1
+--        ) s
+--  WHERE t.SOURCE = s.SOURCE AND t.DEVICE_ID = s.DEVICE_ID AND t.TIMESTAMP = s.TIMESTAMP AND t.SOURCE = '<org_id>'
+--    AND t.FLOWTIME IS NULL;
 
 -- 4. Check, per agency: rows still without FLOWTIME are detection rows whose reading no longer exists.
 SELECT SOURCE, COUNT(*) AS rows_total, COUNT_IF(FLOWTIME IS NULL) AS rows_without_flowtime,

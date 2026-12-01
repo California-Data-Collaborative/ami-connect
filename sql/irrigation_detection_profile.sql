@@ -51,6 +51,7 @@
 --    Before replacing RUN_ALL_IRRIGATION, build the profiles one agency at a time, smallest first, and note how long
 --    each takes. Build them in the Pacific calendar month of the first run under the new procedure: a profile dated
 --    in an earlier month is due again, and the daily run would then build every agency's inside the task.
+--    Also run check 4e first: the daily run writes nothing while an agency is over its limit of rows without FLOWTIME.
 --      CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES('<org_id>', DATEADD('day', -32, CURRENT_TIMESTAMP()), CURRENT_TIMESTAMP());
 -- 4. The checks at the end, the morning after.
 --
@@ -211,10 +212,11 @@ $$;
 --     doubled nor dropped at the ends of the range. A detection row without FLOWTIME has no reading; it is chosen by
 --     its clock and removed.
 --     One transaction, and two cases in which nothing is changed:
---       the range holds detection rows that have no reading with a value at their instant (the reading was removed or
---       lost its value after it was classified, or the row never came from READINGS) and ALLOW_REMOVAL is not TRUE:
---       the call returns a text starting NOTHING CHANGED with their number. Call it again with TRUE once that is
---       understood; those rows are then gone.
+--       the range holds detection rows that have no reading with a value at their instant and ALLOW_REMOVAL is not
+--       TRUE: the call returns a text starting NOTHING CHANGED with their number, split into rows without FLOWTIME,
+--       rows whose reading has lost its value since it was classified, and rows whose reading is gone (removed, or
+--       the row never came from READINGS). Call it again with TRUE once those numbers are understood; the rows are
+--       then gone.
 --       a reading of the range belongs to a meter that has no profile, and so was not written: the call fails.
 CREATE OR REPLACE PROCEDURE CADC_AMI.WAVELET.RECOMPUTE_IRRIGATION(TARGET_ORG VARCHAR, FROM_DAY DATE, TO_DAY DATE, ALLOW_REMOVAL BOOLEAN)
 RETURNS VARCHAR
@@ -227,7 +229,9 @@ DECLARE
     range_start TIMESTAMP_TZ;
     range_end TIMESTAMP_TZ;
     known INTEGER DEFAULT 0;
-    without_reading INTEGER DEFAULT 0;
+    without_flowtime INTEGER DEFAULT 0;
+    value_lost INTEGER DEFAULT 0;
+    reading_gone INTEGER DEFAULT 0;
     unprofiled INTEGER DEFAULT 0;
     rows_deleted INTEGER DEFAULT 0;
     rows_inserted INTEGER DEFAULT 0;
@@ -249,19 +253,24 @@ BEGIN
 
     BEGIN TRANSACTION;
 
-    SELECT COUNT(*) INTO :without_reading
+    SELECT COUNT_IF(g.FLOWTIME IS NULL),
+           COUNT_IF(g.FLOWTIME IS NOT NULL AND r.DEVICE_ID IS NOT NULL),
+           COUNT_IF(g.FLOWTIME IS NOT NULL AND r.DEVICE_ID IS NULL)
+      INTO :without_flowtime, :value_lost, :reading_gone
     FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g
-    LEFT JOIN CADC_AMI.AMI_CONNECT.READINGS r
-           ON r.ORG_ID = :TARGET_ORG AND r.DEVICE_ID = g.DEVICE_ID AND r.FLOWTIME = g.FLOWTIME
-          AND r.INTERVAL_VALUE IS NOT NULL
-          AND r.FLOWTIME >= :range_start AND r.FLOWTIME < :range_end
+    LEFT JOIN (
+        SELECT DEVICE_ID, FLOWTIME, MAX(INTERVAL_VALUE) AS value
+        FROM CADC_AMI.AMI_CONNECT.READINGS
+        WHERE ORG_ID = :TARGET_ORG AND FLOWTIME >= :range_start AND FLOWTIME < :range_end
+        GROUP BY DEVICE_ID, FLOWTIME
+    ) r ON r.DEVICE_ID = g.DEVICE_ID AND r.FLOWTIME = g.FLOWTIME
     WHERE g.SOURCE = :TARGET_ORG
       AND ((g.FLOWTIME >= :range_start AND g.FLOWTIME < :range_end)
            OR (g.FLOWTIME IS NULL AND g.TIMESTAMP >= TO_TIMESTAMP_NTZ(:FROM_DAY) AND g.TIMESTAMP < TO_TIMESTAMP_NTZ(:TO_DAY)))
-      AND r.DEVICE_ID IS NULL;
-    IF (without_reading > 0 AND NOT COALESCE(ALLOW_REMOVAL, FALSE)) THEN
+      AND (r.DEVICE_ID IS NULL OR r.value IS NULL);
+    IF (without_flowtime + value_lost + reading_gone > 0 AND NOT COALESCE(ALLOW_REMOVAL, FALSE)) THEN
         ROLLBACK;
-        RETURN 'NOTHING CHANGED for ' || TARGET_ORG || ': ' || without_reading || ' detection rows of the range have no reading with a value and would be removed; call again with ALLOW_REMOVAL TRUE to remove them';
+        RETURN 'NOTHING CHANGED for ' || TARGET_ORG || ': ' || (without_flowtime + value_lost + reading_gone) || ' detection rows of the range would be removed (' || without_flowtime || ' without FLOWTIME, ' || value_lost || ' whose reading has lost its value, ' || reading_gone || ' whose reading is gone); call again with ALLOW_REMOVAL TRUE to remove them';
     END IF;
 
     DELETE FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION
@@ -330,8 +339,11 @@ $$;
 --     re-stored under another offset. So both sides are bounded by the same instant, not by the clock.
 --     A detection row without FLOWTIME is one whose reading did not exist when FLOWTIME was filled; the post-processor
 --     leaves such rows out, so if that reading appears later its hour is written as a new row. If more than 1 percent
---     of an agency's rows of the window have no FLOWTIME, the FLOWTIME backfill is not finished: the run writes
---     nothing and fails, because it would write those hours a second time.
+--     of an agency's rows of the window have no FLOWTIME, the run writes nothing for any agency and fails, because it
+--     would write that agency's hours a second time: either the FLOWTIME backfill was not finished before this
+--     procedure went live, or readings of the window were removed after it. Check 4e names the agency; the remedy for
+--     removed readings is RECOMPUTE_IRRIGATION with ALLOW_REMOVAL. Rows without FLOWTIME can only date from before
+--     2026-11-30, so the guard has nothing to find once the window has moved past that day.
 --     When an agency's profiles cannot be renewed, the run goes on: that agency's hours are judged with the newest
 --     profiles it has and meters without any wait for the next run. After the rows are written the renewal is tried
 --     once more for each agency it failed for, this time without catching the error, so a renewal that keeps failing
@@ -355,7 +367,7 @@ DECLARE
         SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES()) ORDER BY ORG;
     listed_again CURSOR FOR
         SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES()) ORDER BY ORG;
-    flowtime_not_filled EXCEPTION (-20003, 'RUN_ALL_IRRIGATION: nothing written, an agency has detection rows of the last 30 days without FLOWTIME; finish the backfill of sql/irrigation_detection_flowtime.sql first');
+    flowtime_not_filled EXCEPTION (-20003, 'RUN_ALL_IRRIGATION: nothing written, more than 1 percent of an agency''s detection rows of the window have no FLOWTIME; check 4e of sql/irrigation_detection_profile.sql names the agency');
 BEGIN
     -- The window starts at midnight Pacific, 30 days before today's Pacific date
     first_day := DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', run_at)::DATE);
@@ -435,11 +447,16 @@ BEGIN
 END;
 $$;
 
--- 4. Checks.
+-- 4. Checks. The two statements below fix the moment the checks are taken at and the start of the daily run's window
+--    (midnight Pacific 30 days back) as session variables, so the scans are limited to their days.
+SET IRRIGATION_CHECK_AT = CURRENT_TIMESTAMP()::TIMESTAMP_TZ;
+SET IRRIGATION_WINDOW_START = (
+    SELECT TIMESTAMP_TZ_FROM_PARTS(YEAR(d), MONTH(d), DAY(d), 0, 0, 0, 0, 'America/Los_Angeles')
+      FROM (SELECT DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', $IRRIGATION_CHECK_AT)::DATE) AS d));
 
 -- 4a. Every row the new procedures wrote can be recomputed from its reading, the profile named on it and the agency's
---     override (the current one: see the note on overrides at the top). Per agency,
---     over a range of clock time, on a sample of meters (every meter when the divisor is 1). Expected: differing = 0.
+--     override (the current one: see the note on overrides at the top). Per agency, over a range of clock time, on a
+--     sample of meters (every meter when the divisor is 1). Expected: differing = 0 and no_profile = 0.
 --     A detection row is never rewritten, so a reading that changed after it was classified (a re-pull that corrects a
 --     value, or one that loses its value) is counted apart, as reading_changed, and is not a difference of the rule.
 WITH stored AS (
@@ -448,39 +465,45 @@ WITH stored AS (
      WHERE g.SOURCE = '<org_id>' AND g.TIMESTAMP >= '<from>' AND g.TIMESTAMP < '<to>'
        AND g.PROFILE_DATE IS NOT NULL
        AND ABS(HASH(g.DEVICE_ID)) % 100 = 0
+), profiles AS (
+    SELECT SOURCE, DEVICE_ID, PROFILE_DATE, BASELINE, PASSES_GATE
+      FROM CADC_AMI.WAVELET.IRRIGATION_METER_PROFILE
+     WHERE SOURCE = '<org_id>'
+   QUALIFY ROW_NUMBER() OVER (PARTITION BY SOURCE, DEVICE_ID, PROFILE_DATE ORDER BY COMPUTED_AT DESC) = 1
 ), overrides AS (
     SELECT ORG, OVERRIDE FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES())
 )
 SELECT COUNT(*) AS rows_checked,
+       COUNT_IF(p.DEVICE_ID IS NULL) AS no_profile,
        COUNT_IF(r.DEVICE_ID IS NULL OR s.TOTAL_READING <> ROUND(GREATEST(r.INTERVAL_VALUE, 0), 4)) AS reading_changed,
-       COUNT_IF(r.DEVICE_ID IS NOT NULL AND s.TOTAL_READING = ROUND(GREATEST(r.INTERVAL_VALUE, 0), 4)
+       COUNT_IF(p.DEVICE_ID IS NOT NULL AND r.DEVICE_ID IS NOT NULL
+                AND s.TOTAL_READING = ROUND(GREATEST(r.INTERVAL_VALUE, 0), 4)
                 AND s.IRRIGATION_READING <> ROUND(CADC_AMI.WAVELET.IRRIGATION_AMOUNT(r.INTERVAL_VALUE, p.BASELINE, p.PASSES_GATE, o.OVERRIDE), 4)) AS differing,
        COUNT_IF(s.IRRIGATION_READING > 0) AS irrigating_stored
   FROM stored s
-  JOIN CADC_AMI.WAVELET.IRRIGATION_METER_PROFILE p
-    ON p.SOURCE = s.SOURCE AND p.DEVICE_ID = s.DEVICE_ID AND p.PROFILE_DATE = s.PROFILE_DATE
   JOIN overrides o ON o.ORG = s.SOURCE
+  LEFT JOIN profiles p
+    ON p.SOURCE = s.SOURCE AND p.DEVICE_ID = s.DEVICE_ID AND p.PROFILE_DATE = s.PROFILE_DATE
   LEFT JOIN CADC_AMI.AMI_CONNECT.READINGS r
-    ON r.ORG_ID = s.SOURCE AND r.DEVICE_ID = s.DEVICE_ID AND r.FLOWTIME = s.FLOWTIME AND r.INTERVAL_VALUE IS NOT NULL;
+    ON r.ORG_ID = s.SOURCE AND r.DEVICE_ID = s.DEVICE_ID AND r.FLOWTIME = s.FLOWTIME AND r.INTERVAL_VALUE IS NOT NULL
+   AND r.FLOWTIME >= DATEADD('day', -2, '<from>'::TIMESTAMP_TZ) AND r.FLOWTIME < DATEADD('day', 2, '<to>'::TIMESTAMP_TZ);
 
--- 4b. Readings of the daily run's window (since midnight Pacific 30 days back) that have no detection row, per agency
---     and clock day. Right after a run of the daily task there are none. Later in the day there are the readings
---     loaded since that run; the next run classifies them.
+-- 4b. Readings of the daily run's window that have no detection row, per agency and clock day. Right after a run of
+--     the daily task there are none. Later in the day there are the readings loaded since that run; the next run
+--     classifies them.
 WITH overrides AS (
     SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES())
-), bounds AS (
-    SELECT TIMESTAMP_TZ_FROM_PARTS(YEAR(d), MONTH(d), DAY(d), 0, 0, 0, 0, 'America/Los_Angeles') AS window_start
-      FROM (SELECT DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', CURRENT_TIMESTAMP())::DATE) AS d)
 ), classified AS (
     SELECT g.SOURCE, g.DEVICE_ID, g.FLOWTIME
-      FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE JOIN bounds b
-     WHERE g.FLOWTIME >= b.window_start
+      FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE
+     WHERE g.FLOWTIME >= $IRRIGATION_WINDOW_START
 )
 SELECT r.ORG_ID AS org, r.FLOWTIME::DATE AS clock_day, COUNT(*) AS readings_without_a_detection_row
-  FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID JOIN bounds b
+  FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID
   LEFT JOIN classified c ON c.SOURCE = r.ORG_ID AND c.DEVICE_ID = r.DEVICE_ID AND c.FLOWTIME = r.FLOWTIME
- WHERE r.INTERVAL_VALUE IS NOT NULL AND r.FLOWTIME >= b.window_start
-   AND r.FLOWTIME < CURRENT_TIMESTAMP() AND c.DEVICE_ID IS NULL
+ WHERE r.INTERVAL_VALUE IS NOT NULL
+   AND r.FLOWTIME >= $IRRIGATION_WINDOW_START AND r.FLOWTIME < $IRRIGATION_CHECK_AT
+   AND c.DEVICE_ID IS NULL
  GROUP BY 1, 2
  ORDER BY 1, 2;
 
@@ -490,20 +513,16 @@ SELECT r.ORG_ID AS org, r.FLOWTIME::DATE AS clock_day, COUNT(*) AS readings_with
 --     run the irrigation event backfill.
 WITH overrides AS (
     SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES())
-), bounds AS (
-    SELECT TIMESTAMP_TZ_FROM_PARTS(YEAR(d), MONTH(d), DAY(d), 0, 0, 0, 0, 'America/Los_Angeles') AS window_start,
-           DATEADD('day', -200, CURRENT_TIMESTAMP()) AS oldest
-      FROM (SELECT DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', CURRENT_TIMESTAMP())::DATE) AS d)
 ), classified AS (
     SELECT g.SOURCE, g.DEVICE_ID, g.FLOWTIME
-      FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE JOIN bounds b
-     WHERE g.FLOWTIME >= b.oldest AND g.FLOWTIME < b.window_start
+      FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE
+     WHERE g.FLOWTIME >= DATEADD('day', -200, $IRRIGATION_CHECK_AT) AND g.FLOWTIME < $IRRIGATION_WINDOW_START
 )
 SELECT r.ORG_ID AS org, r.FLOWTIME::DATE AS clock_day, COUNT(*) AS readings_without_a_detection_row
-  FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID JOIN bounds b
+  FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID
   LEFT JOIN classified c ON c.SOURCE = r.ORG_ID AND c.DEVICE_ID = r.DEVICE_ID AND c.FLOWTIME = r.FLOWTIME
  WHERE r.INTERVAL_VALUE IS NOT NULL
-   AND r.FLOWTIME >= b.oldest AND r.FLOWTIME < b.window_start
+   AND r.FLOWTIME >= DATEADD('day', -200, $IRRIGATION_CHECK_AT) AND r.FLOWTIME < $IRRIGATION_WINDOW_START
    AND c.DEVICE_ID IS NULL
  GROUP BY 1, 2
  ORDER BY 1, 2;
@@ -512,4 +531,12 @@ SELECT r.ORG_ID AS org, r.FLOWTIME::DATE AS clock_day, COUNT(*) AS readings_with
 SELECT SOURCE, COUNT(*) AS rows_written, COUNT_IF(FLOWTIME IS NULL) AS without_flowtime
   FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION
  WHERE PROFILE_DATE IS NOT NULL
+ GROUP BY 1 ORDER BY 1;
+
+-- 4e. Detection rows of the daily run's window without FLOWTIME, per agency: what the daily run looks at before it
+--     writes. It writes nothing for any agency while one of them has more than 1 percent.
+SELECT g.SOURCE, COUNT(*) AS rows_in_window, COUNT_IF(g.FLOWTIME IS NULL) AS without_flowtime
+  FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g
+ WHERE g.SOURCE IN (SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES()))
+   AND g.TIMESTAMP >= TO_TIMESTAMP_NTZ(DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', $IRRIGATION_CHECK_AT)::DATE))
  GROUP BY 1 ORDER BY 1;
