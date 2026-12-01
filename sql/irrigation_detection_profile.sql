@@ -10,10 +10,10 @@
 --
 -- After this script:
 --   * IRRIGATION_METER_PROFILE holds, per meter, the figures the detector derives from a meter's history (baseline,
---     winter and summer medians, whether the gate passes), computed from the meter's readings of the two years before
---     the run and renewed on the first run of each calendar month. Two years always hold two summers and two winters,
---     and the window does not grow. A meter with less history is judged on what it has, and a meter seen for the first
---     time has its figures rebuilt every day for its first 15 days.
+--     winter and summer medians, whether the gate passes), computed from the meter's readings of the two years up to
+--     its last reading and renewed on the first run of each calendar month. Two years always hold two summers and two
+--     winters, and the window does not grow. A meter with less history is judged on what it has, and a meter seen for
+--     the first time has its figures rebuilt every day for its first 15 days.
 --   * IRRIGATION_AMOUNT is the detector's row rule as one SQL expression over a reading and its meter's profile. The
 --     daily run, the recompute and the checks below all call it, so they cannot disagree. DETECT_IRRIGATION_V4 is no
 --     longer called; it stays in place for reproducing rows written before this script.
@@ -23,8 +23,9 @@
 --     reading up to about 30 days late is handled by the daily runs, a later one needs a backfill. (At the edge the two
 --     windows are counted from different moments of the day, so a reading 29 or 30 days late can miss the events.)
 --     The same holds after an outage: hours that are loaded more than 30 days after they happened wait for the
---     recompute. Check 4c lists them.
---   * RECOMPUTE_IRRIGATION replaces an agency's detection rows for a range of days in one transaction, with the same
+--     recompute. Check 4c lists them. As before this script, a detection row is never rewritten: a reading whose value
+--     is corrected after it was classified keeps its row until its day is recomputed (check 4a counts those).
+--   * RECOMPUTE_IRRIGATION replaces an agency's detection rows for a range of Pacific days in one transaction, with the same
 --     rule and the meter's current profile. It is how history is brought under the rule (the 2026 rebuild) and how
 --     readings loaded further back than 30 days get classified (followed by the irrigation event backfill). It is
 --     also what follows a repair that removes or re-keys readings: the daily run only adds rows, it never removes
@@ -105,9 +106,10 @@ $$;
 --       its newest one is dated before RUN_AT's calendar month, or
 --       its newest one is from an earlier day and thin: fewer than 360 readings (15 days of hours, about what the
 --       detector was given before this script), on a meter whose first profile is less than 15 days old.
---     The profile is computed from the meter's readings of the two years up to RUN_AT, or from what it has when its
---     history is shorter. A meter whose last reading is more than two years before RUN_AT (it can only be asked about
---     by the recompute of an older range) is judged on the two years up to its last reading instead.
+--     The profile is computed from the meter's readings of the two years up to its last reading, or from what it has
+--     when its history is shorter. For a meter that is reporting that is the two years before the run, give or take
+--     the days since its last reading; for a meter that has stopped (it is only asked about by a recompute) it is its
+--     own last two years, whenever the recompute runs.
 --     The figures are the ones DETECT_IRRIGATION_V4 derives from the rows it is given:
 --       baseline       10th percentile of the non-zero readings; their median when there are 10 or fewer; 0 when none
 --       winter median  median of the readings in January and February (Pacific months), 0 when there are none
@@ -122,14 +124,13 @@ EXECUTE AS OWNER
 AS
 $$
 DECLARE
-    two_years_ago TIMESTAMP_TZ;
     scan_floor TIMESTAMP_TZ;
     profile_date DATE;
     profiles_written INTEGER DEFAULT 0;
 BEGIN
-    two_years_ago := DATEADD('year', -2, RUN_AT);
-    -- No history window starts before this: a meter's last reading is at or after ACTIVE_SINCE
-    scan_floor := LEAST(two_years_ago, DATEADD('year', -2, ACTIVE_SINCE));
+    -- No history window starts before this: a meter's last reading is at or after ACTIVE_SINCE. It only narrows the
+    -- scan of the readings; each meter's own window decides.
+    scan_floor := DATEADD('year', -2, ACTIVE_SINCE);
     profile_date := CONVERT_TIMEZONE('America/Los_Angeles', RUN_AT)::DATE;
     INSERT INTO CADC_AMI.WAVELET.IRRIGATION_METER_PROFILE
         (SOURCE, DEVICE_ID, PROFILE_DATE, HISTORY_START, HISTORY_END, N_READINGS, N_NONZERO, BASELINE,
@@ -156,8 +157,7 @@ BEGIN
         QUALIFY ROW_NUMBER() OVER (PARTITION BY p.SOURCE, p.DEVICE_ID ORDER BY p.PROFILE_DATE DESC, p.COMPUTED_AT DESC) = 1
     ),
     due AS (
-        SELECT a.ORG_ID, a.DEVICE_ID,
-               IFF(a.last_flowtime < :two_years_ago, DATEADD('year', -2, a.last_flowtime), :two_years_ago) AS history_start
+        SELECT a.ORG_ID, a.DEVICE_ID, DATEADD('year', -2, a.last_flowtime) AS history_start
         FROM active a
         LEFT JOIN newest n ON n.SOURCE = a.ORG_ID AND n.DEVICE_ID = a.DEVICE_ID
         WHERE n.DEVICE_ID IS NULL
@@ -203,16 +203,20 @@ BEGIN
 END;
 $$;
 
--- 3d. The recompute. Replaces the agency's detection rows whose clock day is from FROM_DAY up to, not including, TO_DAY
---     with the classification of every reading of those days under the rule above and each meter's current profile.
---     Meters of the range that are due a profile get one first. One transaction, and two cases in which nothing is
---     changed:
---       a reading of the range belongs to a meter that has no profile, and so was not written: the call fails;
---       the range would end up with fewer rows than it has (readings that were removed or lost their value since they
---       were classified, or detection rows that never came from READINGS) and ALLOW_FEWER is not TRUE: the call
---       returns a text starting NOTHING CHANGED with both counts. Call it again with TRUE once the difference is
---       understood; the rows without a reading are then gone.
-CREATE OR REPLACE PROCEDURE CADC_AMI.WAVELET.RECOMPUTE_IRRIGATION(TARGET_ORG VARCHAR, FROM_DAY DATE, TO_DAY DATE, ALLOW_FEWER BOOLEAN)
+-- 3d. The recompute. Replaces the agency's detection rows of the Pacific calendar days from FROM_DAY up to, not
+--     including, TO_DAY with the classification of every reading of those days under the rule above and each meter's
+--     current profile. Meters of the range that are due a profile get one first.
+--     The days are Pacific days whatever offset the agency's readings are stored in, and both the rows removed and the
+--     readings written are chosen by their instant (FLOWTIME), so readings re-stored under another offset are neither
+--     doubled nor dropped at the ends of the range. A detection row without FLOWTIME has no reading; it is chosen by
+--     its clock and removed.
+--     One transaction, and two cases in which nothing is changed:
+--       the range holds detection rows that have no reading with a value at their instant (the reading was removed or
+--       lost its value after it was classified, or the row never came from READINGS) and ALLOW_REMOVAL is not TRUE:
+--       the call returns a text starting NOTHING CHANGED with their number. Call it again with TRUE once that is
+--       understood; those rows are then gone.
+--       a reading of the range belongs to a meter that has no profile, and so was not written: the call fails.
+CREATE OR REPLACE PROCEDURE CADC_AMI.WAVELET.RECOMPUTE_IRRIGATION(TARGET_ORG VARCHAR, FROM_DAY DATE, TO_DAY DATE, ALLOW_REMOVAL BOOLEAN)
 RETURNS VARCHAR
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -220,9 +224,10 @@ AS
 $$
 DECLARE
     run_at TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_TZ;
-    scan_from TIMESTAMP_TZ;
-    scan_to TIMESTAMP_TZ;
+    range_start TIMESTAMP_TZ;
+    range_end TIMESTAMP_TZ;
     known INTEGER DEFAULT 0;
+    without_reading INTEGER DEFAULT 0;
     unprofiled INTEGER DEFAULT 0;
     rows_deleted INTEGER DEFAULT 0;
     rows_inserted INTEGER DEFAULT 0;
@@ -236,19 +241,33 @@ BEGIN
         RAISE unknown_org;
     END IF;
 
-    -- Instants two days either side of the range, whatever the session's time zone: they only narrow the scan, the
-    -- day tests below decide
-    scan_from := DATEADD('day', -2, FROM_DAY)::TIMESTAMP_TZ;
-    scan_to := DATEADD('day', 2, TO_DAY)::TIMESTAMP_TZ;
+    -- Midnight Pacific of the two days, as instants
+    range_start := TIMESTAMP_TZ_FROM_PARTS(YEAR(FROM_DAY), MONTH(FROM_DAY), DAY(FROM_DAY), 0, 0, 0, 0, 'America/Los_Angeles');
+    range_end := TIMESTAMP_TZ_FROM_PARTS(YEAR(TO_DAY), MONTH(TO_DAY), DAY(TO_DAY), 0, 0, 0, 0, 'America/Los_Angeles');
 
-    CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES(:TARGET_ORG, :scan_from, :run_at);
+    CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES(:TARGET_ORG, :range_start, :run_at);
 
     BEGIN TRANSACTION;
 
+    SELECT COUNT(*) INTO :without_reading
+    FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g
+    LEFT JOIN CADC_AMI.AMI_CONNECT.READINGS r
+           ON r.ORG_ID = :TARGET_ORG AND r.DEVICE_ID = g.DEVICE_ID AND r.FLOWTIME = g.FLOWTIME
+          AND r.INTERVAL_VALUE IS NOT NULL
+          AND r.FLOWTIME >= :range_start AND r.FLOWTIME < :range_end
+    WHERE g.SOURCE = :TARGET_ORG
+      AND ((g.FLOWTIME >= :range_start AND g.FLOWTIME < :range_end)
+           OR (g.FLOWTIME IS NULL AND g.TIMESTAMP >= TO_TIMESTAMP_NTZ(:FROM_DAY) AND g.TIMESTAMP < TO_TIMESTAMP_NTZ(:TO_DAY)))
+      AND r.DEVICE_ID IS NULL;
+    IF (without_reading > 0 AND NOT COALESCE(ALLOW_REMOVAL, FALSE)) THEN
+        ROLLBACK;
+        RETURN 'NOTHING CHANGED for ' || TARGET_ORG || ': ' || without_reading || ' detection rows of the range have no reading with a value and would be removed; call again with ALLOW_REMOVAL TRUE to remove them';
+    END IF;
+
     DELETE FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION
     WHERE SOURCE = :TARGET_ORG
-      AND TIMESTAMP >= TO_TIMESTAMP_NTZ(:FROM_DAY)
-      AND TIMESTAMP < TO_TIMESTAMP_NTZ(:TO_DAY);
+      AND ((FLOWTIME >= :range_start AND FLOWTIME < :range_end)
+           OR (FLOWTIME IS NULL AND TIMESTAMP >= TO_TIMESTAMP_NTZ(:FROM_DAY) AND TIMESTAMP < TO_TIMESTAMP_NTZ(:TO_DAY)));
     rows_deleted := SQLROWCOUNT;
 
     INSERT INTO CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION
@@ -273,8 +292,7 @@ BEGIN
         JOIN overrides o ON o.ORG = r.ORG_ID
         WHERE r.ORG_ID = :TARGET_ORG
           AND r.INTERVAL_VALUE IS NOT NULL
-          AND r.FLOWTIME >= :scan_from AND r.FLOWTIME < :scan_to AND r.FLOWTIME < :run_at
-          AND r.FLOWTIME::DATE >= :FROM_DAY AND r.FLOWTIME::DATE < :TO_DAY
+          AND r.FLOWTIME >= :range_start AND r.FLOWTIME < :range_end AND r.FLOWTIME < :run_at
     )
     SELECT ORG_ID, DEVICE_ID, FLOWTIME::TIMESTAMP_NTZ, FLOWTIME,
            ROUND(reading, 4), ROUND(reading - irrigation, 4), ROUND(irrigation, 4),
@@ -292,16 +310,11 @@ BEGIN
     ) p ON p.DEVICE_ID = r.DEVICE_ID
     WHERE r.ORG_ID = :TARGET_ORG
       AND r.INTERVAL_VALUE IS NOT NULL
-      AND r.FLOWTIME >= :scan_from AND r.FLOWTIME < :scan_to AND r.FLOWTIME < :run_at
-      AND r.FLOWTIME::DATE >= :FROM_DAY AND r.FLOWTIME::DATE < :TO_DAY
+      AND r.FLOWTIME >= :range_start AND r.FLOWTIME < :range_end AND r.FLOWTIME < :run_at
       AND p.DEVICE_ID IS NULL;
     IF (unprofiled > 0) THEN
         ROLLBACK;
         RAISE no_profile;
-    END IF;
-    IF (rows_inserted < rows_deleted AND NOT COALESCE(ALLOW_FEWER, FALSE)) THEN
-        ROLLBACK;
-        RETURN 'NOTHING CHANGED for ' || TARGET_ORG || ': the range holds ' || rows_deleted || ' detection rows and its readings give ' || rows_inserted || '; call again with ALLOW_FEWER TRUE to replace them anyway';
     END IF;
     COMMIT;
     RETURN 'irrigation recompute complete for ' || TARGET_ORG || ': ' || rows_deleted || ' rows deleted, ' || rows_inserted || ' inserted';
@@ -309,14 +322,16 @@ END;
 $$;
 
 -- 3e. The daily run, called by the task IRRIGATION_DETECTION_DAILY. Renews the profiles that are due, one agency at a
---     time, then classifies every reading of the last 30 days that has no detection row, the same 30 days the
---     post-processor covers after every load. Readings that arrive later than that (Thousand Oaks pulls each day again
---     after 180 days) are left to RECOMPUTE_IRRIGATION, as late leaks are left to the leak backfill.
+--     time, then classifies every reading since midnight Pacific 30 days back that has no detection row, the same 30
+--     days the post-processor covers after every load. Readings that arrive later than that (Thousand Oaks pulls each
+--     day again after 180 days) are left to RECOMPUTE_IRRIGATION, as late leaks are left to the leak backfill.
 --     A reading and its detection row are the same hour when their FLOWTIME is equal; the clock TIMESTAMP is ambiguous
 --     in the daylight-saving fall-back hour, and differs from the reading's clock when an agency's readings were
---     re-stored under another offset. So both sides are bounded by the instant, not by the clock. A detection row without FLOWTIME is one whose reading did not exist when
---     FLOWTIME was filled; the post-processor leaves such rows out, so if that reading appears later its hour is
---     written as a new row.
+--     re-stored under another offset. So both sides are bounded by the same instant, not by the clock.
+--     A detection row without FLOWTIME is one whose reading did not exist when FLOWTIME was filled; the post-processor
+--     leaves such rows out, so if that reading appears later its hour is written as a new row. If more than 1 percent
+--     of an agency's rows of the window have no FLOWTIME, the FLOWTIME backfill is not finished: the run writes
+--     nothing and fails, because it would write those hours a second time.
 --     When an agency's profiles cannot be renewed, the run goes on: that agency's hours are judged with the newest
 --     profiles it has and meters without any wait for the next run. After the rows are written the renewal is tried
 --     once more for each agency it failed for, this time without catching the error, so a renewal that keeps failing
@@ -330,25 +345,39 @@ AS
 $$
 DECLARE
     run_at TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_TZ;
-    scan_from TIMESTAMP_TZ;
     first_day DATE;
+    window_start TIMESTAMP_TZ;
     agency_org VARCHAR;
     profiles_failed VARCHAR DEFAULT ' ';
+    not_filled INTEGER DEFAULT 0;
     rows_inserted INTEGER DEFAULT 0;
     listed CURSOR FOR
         SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES()) ORDER BY ORG;
     listed_again CURSOR FOR
         SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES()) ORDER BY ORG;
+    flowtime_not_filled EXCEPTION (-20003, 'RUN_ALL_IRRIGATION: nothing written, an agency has detection rows of the last 30 days without FLOWTIME; finish the backfill of sql/irrigation_detection_flowtime.sql first');
 BEGIN
-    -- The window is the last 30 clock days counted from today's date in Pacific time. scan_from is an instant two
-    -- days before it that only narrows the scan of the readings, whatever offset an agency's readings are stored in
+    -- The window starts at midnight Pacific, 30 days before today's Pacific date
     first_day := DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', run_at)::DATE);
-    scan_from := DATEADD('day', -32, run_at);
+    window_start := TIMESTAMP_TZ_FROM_PARTS(YEAR(first_day), MONTH(first_day), DAY(first_day), 0, 0, 0, 0, 'America/Los_Angeles');
+
+    SELECT COUNT(*) INTO :not_filled
+    FROM (
+        SELECT g.SOURCE
+        FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g
+        WHERE g.SOURCE IN (SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES()))
+          AND g.TIMESTAMP >= TO_TIMESTAMP_NTZ(:first_day)
+        GROUP BY g.SOURCE
+        HAVING COUNT_IF(g.FLOWTIME IS NULL) > 0.01 * COUNT(*)
+    );
+    IF (not_filled > 0) THEN
+        RAISE flowtime_not_filled;
+    END IF;
 
     FOR agency IN listed DO
         agency_org := agency.ORG;
         BEGIN
-            CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES(:agency_org, :scan_from, :run_at);
+            CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES(:agency_org, :window_start, :run_at);
         EXCEPTION
             WHEN OTHER THEN
                 profiles_failed := profiles_failed || agency_org || ' ';
@@ -365,7 +394,7 @@ BEGIN
         SELECT g.SOURCE, g.DEVICE_ID, g.FLOWTIME
         FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g
         JOIN overrides o ON o.ORG = g.SOURCE
-        WHERE g.FLOWTIME >= :scan_from
+        WHERE g.FLOWTIME >= :window_start
     ),
     unclassified AS (
         SELECT r.ORG_ID, r.DEVICE_ID, r.FLOWTIME, r.INTERVAL_VALUE
@@ -373,8 +402,7 @@ BEGIN
         JOIN overrides o ON o.ORG = r.ORG_ID
         LEFT JOIN classified c ON c.SOURCE = r.ORG_ID AND c.DEVICE_ID = r.DEVICE_ID AND c.FLOWTIME = r.FLOWTIME
         WHERE r.INTERVAL_VALUE IS NOT NULL
-          AND r.FLOWTIME >= :scan_from AND r.FLOWTIME < :run_at
-          AND r.FLOWTIME::DATE >= :first_day
+          AND r.FLOWTIME >= :window_start AND r.FLOWTIME < :run_at
           AND c.DEVICE_ID IS NULL
     ),
     current_profile AS (
@@ -400,7 +428,7 @@ BEGIN
     FOR agency IN listed_again DO
         agency_org := agency.ORG;
         IF (CONTAINS(profiles_failed, ' ' || agency_org || ' ')) THEN
-            CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES(:agency_org, :scan_from, :run_at);
+            CALL CADC_AMI.WAVELET.REFRESH_IRRIGATION_PROFILES(:agency_org, :window_start, :run_at);
         END IF;
     END FOR;
     RETURN 'irrigation detection complete: ' || rows_inserted || ' new rows inserted';
@@ -435,39 +463,47 @@ SELECT COUNT(*) AS rows_checked,
   LEFT JOIN CADC_AMI.AMI_CONNECT.READINGS r
     ON r.ORG_ID = s.SOURCE AND r.DEVICE_ID = s.DEVICE_ID AND r.FLOWTIME = s.FLOWTIME AND r.INTERVAL_VALUE IS NOT NULL;
 
--- 4b. Readings of the last 30 days that have no detection row, per agency and clock day. Right after a run of the
---     daily task there are none. Later in the day there are the readings loaded since that run; the next run
---     classifies them.
+-- 4b. Readings of the daily run's window (since midnight Pacific 30 days back) that have no detection row, per agency
+--     and clock day. Right after a run of the daily task there are none. Later in the day there are the readings
+--     loaded since that run; the next run classifies them.
 WITH overrides AS (
     SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES())
+), bounds AS (
+    SELECT TIMESTAMP_TZ_FROM_PARTS(YEAR(d), MONTH(d), DAY(d), 0, 0, 0, 0, 'America/Los_Angeles') AS window_start
+      FROM (SELECT DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', CURRENT_TIMESTAMP())::DATE) AS d)
 ), classified AS (
     SELECT g.SOURCE, g.DEVICE_ID, g.FLOWTIME
-      FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE
-     WHERE g.FLOWTIME >= DATEADD('day', -32, CURRENT_TIMESTAMP())
+      FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE JOIN bounds b
+     WHERE g.FLOWTIME >= b.window_start
 )
 SELECT r.ORG_ID AS org, r.FLOWTIME::DATE AS clock_day, COUNT(*) AS readings_without_a_detection_row
-  FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID
+  FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID JOIN bounds b
   LEFT JOIN classified c ON c.SOURCE = r.ORG_ID AND c.DEVICE_ID = r.DEVICE_ID AND c.FLOWTIME = r.FLOWTIME
- WHERE r.INTERVAL_VALUE IS NOT NULL AND r.FLOWTIME::DATE >= DATEADD('day', -30, CURRENT_DATE())
+ WHERE r.INTERVAL_VALUE IS NOT NULL AND r.FLOWTIME >= b.window_start
    AND r.FLOWTIME < CURRENT_TIMESTAMP() AND c.DEVICE_ID IS NULL
  GROUP BY 1, 2
  ORDER BY 1, 2;
 
--- 4c. Readings from 31 to 120 days back that have no detection row, per agency and clock day: hours loaded more than
---     30 days after they happened (an outage, a long lagged pull). The daily run does not look at them; classify them
---     with RECOMPUTE_IRRIGATION for those days, then run the irrigation event backfill.
+-- 4c. Readings older than the daily run's window, back to 200 days, that have no detection row, per agency and clock
+--     day: hours loaded more than 30 days after they happened (an outage, a long lagged pull such as Thousand Oaks's
+--     at 180 days). The daily run does not look at them; classify them with RECOMPUTE_IRRIGATION for those days, then
+--     run the irrigation event backfill.
 WITH overrides AS (
     SELECT ORG FROM TABLE(CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES())
+), bounds AS (
+    SELECT TIMESTAMP_TZ_FROM_PARTS(YEAR(d), MONTH(d), DAY(d), 0, 0, 0, 0, 'America/Los_Angeles') AS window_start,
+           DATEADD('day', -200, CURRENT_TIMESTAMP()) AS oldest
+      FROM (SELECT DATEADD('day', -30, CONVERT_TIMEZONE('America/Los_Angeles', CURRENT_TIMESTAMP())::DATE) AS d)
 ), classified AS (
     SELECT g.SOURCE, g.DEVICE_ID, g.FLOWTIME
-      FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE
-     WHERE g.FLOWTIME >= DATEADD('day', -122, CURRENT_TIMESTAMP()) AND g.FLOWTIME < DATEADD('day', -29, CURRENT_TIMESTAMP())
+      FROM CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION g JOIN overrides o ON o.ORG = g.SOURCE JOIN bounds b
+     WHERE g.FLOWTIME >= b.oldest AND g.FLOWTIME < b.window_start
 )
 SELECT r.ORG_ID AS org, r.FLOWTIME::DATE AS clock_day, COUNT(*) AS readings_without_a_detection_row
-  FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID
+  FROM CADC_AMI.AMI_CONNECT.READINGS r JOIN overrides o ON o.ORG = r.ORG_ID JOIN bounds b
   LEFT JOIN classified c ON c.SOURCE = r.ORG_ID AND c.DEVICE_ID = r.DEVICE_ID AND c.FLOWTIME = r.FLOWTIME
  WHERE r.INTERVAL_VALUE IS NOT NULL
-   AND r.FLOWTIME >= DATEADD('day', -120, CURRENT_TIMESTAMP()) AND r.FLOWTIME < DATEADD('day', -31, CURRENT_TIMESTAMP())
+   AND r.FLOWTIME >= b.oldest AND r.FLOWTIME < b.window_start
    AND c.DEVICE_ID IS NULL
  GROUP BY 1, 2
  ORDER BY 1, 2;

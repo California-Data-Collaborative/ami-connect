@@ -460,7 +460,7 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             WHERE NOT ({too_late_hours}) AND NOT ({nulled_hours})
         """
         cls.rows_before_recompute = tuple(cls._query(fingerprint)[0])
-        # The range would end up with fewer rows (24 readings lost their value, 6 arrived): refused unless allowed
+        # The range holds 24 rows whose reading lost its value: the recompute would remove them, so it asks first
         cursor.execute(
             f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2026-10-01'::DATE, '2026-12-02'::DATE, FALSE)"
         )
@@ -787,11 +787,10 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
     def test_negative_reading_counts_as_zero(self):
         self.assertEqual((0.0, 0.0, 0.0), self.detection_facts["negative_hour"])
 
-    def test_recompute_refuses_to_leave_fewer_rows_unless_allowed(self):
-        rows = self.detection_facts["rows"]
+    def test_recompute_removes_rows_without_a_reading_only_when_allowed(self):
         self.assertEqual(
-            f"NOTHING CHANGED for {ORG}: the range holds {rows} detection rows and its readings give "
-            f"{rows + self.too_late_rows - self.nulled_rows}; call again with ALLOW_FEWER TRUE to replace them anyway",
+            f"NOTHING CHANGED for {ORG}: {self.nulled_rows} detection rows of the range have no reading with a value "
+            "and would be removed; call again with ALLOW_REMOVAL TRUE to remove them",
             self.refused_recompute_result,
         )
         self.assertEqual(self.rows_before_recompute, self.rows_after_refused_recompute)
