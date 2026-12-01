@@ -460,8 +460,17 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             WHERE NOT ({too_late_hours}) AND NOT ({nulled_hours})
         """
         cls.rows_before_recompute = tuple(cls._query(fingerprint)[0])
+        # The range would end up with fewer rows (24 readings lost their value, 6 arrived): refused unless allowed
         cursor.execute(
-            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2026-10-01'::DATE, '2026-12-02'::DATE)"
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2026-10-01'::DATE, '2026-12-02'::DATE, FALSE)"
+        )
+        cls.refused_recompute_result = cursor.fetchone()[0]
+        cls.rows_after_refused_recompute = tuple(cls._query(fingerprint)[0])
+        cls.too_late_rows_after_refused_recompute = cls._query(
+            f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {too_late_hours}"
+        )[0][0]
+        cursor.execute(
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2026-10-01'::DATE, '2026-12-02'::DATE, TRUE)"
         )
         cls.recompute_result = cursor.fetchone()[0]
         cls.rows_after_recompute = tuple(cls._query(fingerprint)[0])
@@ -478,14 +487,23 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             )
         ]
 
-        # The recompute of a range more than two years back, for a meter silent since
+        # The recompute of a range more than two years back, for a meter silent since. Only that meter gets a
+        # profile, from the two years up to its last reading.
+        profiles_before = cls._query("SELECT COUNT(*) FROM IRRIGATION_METER_PROFILE")[
+            0
+        ][0]
         cursor.execute(
-            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2024-10-01'::DATE, '2024-11-01'::DATE)"
+            f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2024-10-01'::DATE, '2024-11-01'::DATE, FALSE)"
         )
         cls.old_range_recompute_result = cursor.fetchone()[0]
+        cls.profiles_added_by_old_range = (
+            cls._query("SELECT COUNT(*) FROM IRRIGATION_METER_PROFILE")[0][0]
+            - profiles_before
+        )
         cls.retired = tuple(cls._query("""
                 SELECT (SELECT COUNT(*) FROM IRRIGATION_METER_PROFILE
-                        WHERE DEVICE_ID = 'retired' AND HISTORY_START < '2024-10-20'::TIMESTAMP_TZ AND BASELINE = 1.0),
+                        WHERE DEVICE_ID = 'retired' AND BASELINE = 1.0 AND N_READINGS = 24
+                          AND HISTORY_START = '2022-10-20 23:00 +00:00'::TIMESTAMP_TZ),
                        COUNT(*), COUNT_IF(IRRIGATION_READING > 0), MAX(IRRIGATION_READING)
                 FROM GLOBAL_IRRIGATION_DETECTION WHERE DEVICE_ID = 'retired'
             """)[0])
@@ -769,6 +787,16 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
     def test_negative_reading_counts_as_zero(self):
         self.assertEqual((0.0, 0.0, 0.0), self.detection_facts["negative_hour"])
 
+    def test_recompute_refuses_to_leave_fewer_rows_unless_allowed(self):
+        rows = self.detection_facts["rows"]
+        self.assertEqual(
+            f"NOTHING CHANGED for {ORG}: the range holds {rows} detection rows and its readings give "
+            f"{rows + self.too_late_rows - self.nulled_rows}; call again with ALLOW_FEWER TRUE to replace them anyway",
+            self.refused_recompute_result,
+        )
+        self.assertEqual(self.rows_before_recompute, self.rows_after_refused_recompute)
+        self.assertEqual(0, self.too_late_rows_after_refused_recompute)
+
     def test_recompute_writes_back_the_rows_of_the_daily_runs(self):
         rows = self.detection_facts["rows"]
         self.assertEqual(self.rows_before_recompute, self.rows_after_recompute)
@@ -788,13 +816,14 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             ),
             self.old_range_recompute_result,
         )
-        # One profile whose history reaches back to the range, a baseline of 1.0; 24 rows, one hour of 19.0
+        # One profile, from the two years up to its last reading, a baseline of 1.0; 24 rows, one hour of 19.0
         self.assertEqual((1, len(RETIRED), 1, 19.0), self.retired)
+        self.assertEqual(1, self.profiles_added_by_old_range)
 
     def test_recompute_refuses_an_org_outside_the_district_list(self):
         with self.assertRaises(Exception) as raised:
             self._query(
-                f"CALL {self.qualified_schema}.RECOMPUTE_IRRIGATION('cadc_not_listed', '2026-10-01'::DATE, '2026-12-02'::DATE)"
+                f"CALL {self.qualified_schema}.RECOMPUTE_IRRIGATION('cadc_not_listed', '2026-10-01'::DATE, '2026-12-02'::DATE, FALSE)"
             )
         self.assertIn("not listed", str(raised.exception))
 
