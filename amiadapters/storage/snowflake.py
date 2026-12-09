@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import logging
+import time
 from typing import List, Set
 
 import pytz
@@ -24,6 +25,18 @@ DETECTION_TABLE = "wavelet.global_irrigation_detection"
 READINGS_TABLE = "ami_connect.readings"
 # Size of each window when recomputing irrigation history
 IRRIGATION_BACKFILL_WINDOW_DAYS = 30
+
+# Wavelet reads this table every night: each environment resyncs its leak or irrigation events
+# with the event tables for the rows addressed to it (one row per org, event type and environment).
+EVENT_RESYNC_REQUESTS_TABLE = "ami_connect.event_resync_requests"
+EVENT_RESYNC_ENVIRONMENTS = ("dev", "staging", "production")
+EVENT_TYPES = ("leak", "irrigation")
+
+# Recomputing irrigation detection while the daily detection task runs can store an hour twice:
+# both write the detection table (see sql/irrigation_detection_profile.sql)
+DAILY_DETECTION_TASK = "IRRIGATION_DETECTION_DAILY"
+DETECTION_TASK_POLL_SECONDS = 60
+DETECTION_TASK_MAX_POLLS = 60
 
 
 class RawSnowflakeTableLoader(ABC):
@@ -1196,6 +1209,114 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
             group by org_id, device_id, event_id, event_start_ts, event_end_ts, event_hrs
         """
         conn.cursor().execute(ami_irrigation_agg_sql)
+
+    def recompute_irrigation_detection(
+        self,
+        first_day: date,
+        last_day: date,
+        allow_removal: bool,
+        sleep=time.sleep,
+    ) -> str:
+        """
+        Recompute this org's irrigation detection for the Pacific days first_day..last_day with
+        the existing procedure, once the daily detection task is not running.
+
+        The procedure returns a message starting with NOTHING CHANGED, without an error, when it
+        would have to remove detection rows and allow_removal is false. That is a failure here.
+        """
+        cursor = self.sink_config.connection().cursor()
+        for _ in range(DETECTION_TASK_MAX_POLLS):
+            cursor.execute(
+                """
+                select count(*)
+                from table(information_schema.task_history(task_name => %(task)s))
+                where state = 'EXECUTING'
+                """,
+                {"task": DAILY_DETECTION_TASK},
+            )
+            if cursor.fetchone()[0] == 0:
+                break
+            logger.info(
+                f"{DAILY_DETECTION_TASK} is running, waiting to recompute {self.org_id}"
+            )
+            sleep(DETECTION_TASK_POLL_SECONDS)
+        else:
+            raise Exception(
+                f"{DAILY_DETECTION_TASK} was still running after {DETECTION_TASK_MAX_POLLS} checks; "
+                f"irrigation detection for {self.org_id} was not recomputed"
+            )
+
+        # The procedure's last day is not itself recomputed
+        cursor.execute(
+            "call wavelet.recompute_irrigation(%(org_id)s, %(first_day)s, %(to_day)s, %(allow_removal)s)",
+            {
+                "org_id": self.org_id,
+                "first_day": first_day,
+                "to_day": last_day + timedelta(days=1),
+                "allow_removal": allow_removal,
+            },
+        )
+        message = cursor.fetchone()[0]
+        if message.startswith("NOTHING CHANGED"):
+            raise Exception(message)
+        logger.info(f"Recomputed irrigation detection for {self.org_id}: {message}")
+        return message
+
+    def request_event_resync(
+        self,
+        environments: List[str],
+        event_types: List[str],
+        first_day: date,
+        last_day: date,
+        allow_mass_delete: bool,
+        reason: str,
+        requested_by: str,
+    ):
+        """
+        Ask the given Wavelet environments to resync this org's events for first_day..last_day
+        (Pacific days, both included): one row per environment and event type.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(f"""
+            create table if not exists {EVENT_RESYNC_REQUESTS_TABLE} (
+                id integer autoincrement,
+                environment varchar not null,
+                org_id varchar not null,
+                event_type varchar not null,
+                start_date date not null,
+                end_date date not null,
+                allow_mass_delete boolean not null default false,
+                reason varchar,
+                requested_by varchar,
+                requested_at timestamp_tz not null default current_timestamp(),
+                cancelled_at timestamp_tz
+            )
+        """)
+        for environment in environments:
+            for event_type in event_types:
+                cursor.execute(
+                    f"""
+                    insert into {EVENT_RESYNC_REQUESTS_TABLE}
+                        (environment, org_id, event_type, start_date, end_date, allow_mass_delete, reason, requested_by)
+                    values
+                        (%(environment)s, %(org_id)s, %(event_type)s, %(start_date)s, %(end_date)s,
+                         %(allow_mass_delete)s, %(reason)s, %(requested_by)s)
+                    """,
+                    {
+                        "environment": environment,
+                        "org_id": self.org_id,
+                        "event_type": event_type,
+                        "start_date": first_day,
+                        "end_date": last_day,
+                        "allow_mass_delete": allow_mass_delete,
+                        "reason": reason,
+                        "requested_by": requested_by,
+                    },
+                )
+        logger.info(
+            f"Requested a {'/'.join(event_types)} resync of {self.org_id} from {first_day} to {last_day} "
+            f"in {', '.join(environments)}"
+        )
 
     def _meter_tuple(self, meter: GeneralMeter, row_active_from: datetime):
         result = [
