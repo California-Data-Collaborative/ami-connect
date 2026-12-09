@@ -8,6 +8,8 @@ from amicontrol.dags.event_resync_dags import (
 )
 from test.base_test_case import BaseTestCase
 
+TODAY = datetime.date(2026, 12, 8)
+
 
 def params(**overrides) -> dict:
     return {
@@ -35,19 +37,26 @@ def adapter_with_sink(org_id: str) -> tuple[MagicMock, MagicMock]:
 
 class TestEventResyncRequest(BaseTestCase):
 
-    def test_end_date_defaults_to_today(self):
-        request = EventResyncRequest(
-            params(end_date=None), today=datetime.date(2026, 12, 8)
+    def test_end_date_defaults_to_the_pacific_day_the_run_was_triggered(self):
+        dag_run = MagicMock()
+        # 03:00 UTC on 12/8 is still 12/7 in Pacific time
+        dag_run.logical_date = datetime.datetime(
+            2026, 12, 8, 3, tzinfo=datetime.timezone.utc
         )
-        self.assertEqual(datetime.date(2026, 12, 8), request.last_day)
+        request = EventResyncRequest.from_context(
+            {"params": params(end_date=None), "dag_run": dag_run}
+        )
+        self.assertEqual(datetime.date(2026, 12, 7), request.last_day)
 
     def test_start_after_end_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "after end_date"):
-            EventResyncRequest(params(start_date="2026-04-01"))
+            EventResyncRequest(params(start_date="2026-04-01"), today=TODAY)
 
     def test_detection_recompute_needs_irrigation(self):
         with self.assertRaisesRegex(ValueError, "only applies to irrigation"):
-            EventResyncRequest(params(event_types=["leak"], recompute_detection=True))
+            EventResyncRequest(
+                params(event_types=["leak"], recompute_detection=True), today=TODAY
+            )
 
 
 class TestEventResyncDag(BaseTestCase):
@@ -60,6 +69,9 @@ class TestEventResyncDag(BaseTestCase):
     def run_task(self, task_id: str, **overrides):
         dag_run = MagicMock()
         dag_run.run_id = "manual__2026-12-08"
+        dag_run.logical_date = datetime.datetime(
+            2026, 12, 8, 18, tzinfo=datetime.timezone.utc
+        )
         self.dag.get_task(task_id).python_callable(
             params=params(**overrides), dag_run=dag_run
         )

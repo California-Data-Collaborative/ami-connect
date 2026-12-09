@@ -1,6 +1,8 @@
 from datetime import date, datetime
 from typing import List
 
+import pytz
+
 from airflow.decorators import dag, task
 from airflow.models.param import Param
 from airflow.notifications.basenotifier import BaseNotifier
@@ -11,6 +13,8 @@ from amiadapters.storage.snowflake import (
     EVENT_TYPES,
     SnowflakeStorageSink,
 )
+
+PACIFIC = pytz.timezone("America/Los_Angeles")
 
 
 def event_resync_params(org_ids: List[str]) -> dict:
@@ -32,8 +36,10 @@ def event_resync_params(org_ids: List[str]) -> dict:
             type="string",
             format="date",
             description=(
-                "First day, YYYY-MM-DD. An irrigation event running across this day is rebuilt from "
-                "its stored start, so start at the beginning of the history or on a day no event crosses."
+                "First day, YYYY-MM-DD. The detection recompute counts Pacific days; the event rebuild "
+                "counts days of each reading's stored time (UTC for Moulton Niguel and Valley County). "
+                "An irrigation event running across this day is rebuilt from its stored start, so start "
+                "at the beginning of the history or on a day no event crosses."
             ),
         ),
         "end_date": Param(
@@ -41,14 +47,19 @@ def event_resync_params(org_ids: List[str]) -> dict:
             type=["null", "string"],
             format="date",
             description=(
-                "Last day, YYYY-MM-DD. Defaults to today. Run through today, or at least to 31 days ago: "
+                "Last day, YYYY-MM-DD. Defaults to the day the run was triggered, in Pacific time. Run "
+                "through today, or at least to 31 days ago: "
                 "an irrigation event crossing the last day stays cut there until a daily run covers it."
             ),
         ),
         "recompute_detection": Param(
             False,
             type="boolean",
-            description="Recompute irrigation detection for the range first (needs irrigation in event_types).",
+            description=(
+                "Recompute irrigation detection for the range first (needs irrigation in event_types). "
+                "It waits while the daily detection task (06:00 Pacific) runs or is due within two hours; "
+                "a recompute longer than that can still overlap it, so trigger long ones in the afternoon."
+            ),
         ),
         "allow_removal": Param(
             False,
@@ -112,7 +123,7 @@ def event_resync_dag_factory(
 
         @task()
         def recompute_detection(**context):
-            request = EventResyncRequest.from_params(context["params"])
+            request = EventResyncRequest.from_context(context)
             if request.handoff_only or not request.recompute_detection:
                 return
             for sink in request.sinks(adapters_by_org):
@@ -122,7 +133,7 @@ def event_resync_dag_factory(
 
         @task()
         def rebuild_events(**context):
-            request = EventResyncRequest.from_params(context["params"])
+            request = EventResyncRequest.from_context(context)
             if request.handoff_only:
                 return
             run_id = context["dag_run"].run_id
@@ -135,7 +146,7 @@ def event_resync_dag_factory(
 
         @task()
         def request_wavelet_resync(**context):
-            request = EventResyncRequest.from_params(context["params"])
+            request = EventResyncRequest.from_context(context)
             for sink in request.sinks(adapters_by_org):
                 sink.request_event_resync(
                     request.environments,
@@ -155,12 +166,12 @@ def event_resync_dag_factory(
 class EventResyncRequest:
     """The DAG's params, checked once more when each task runs."""
 
-    def __init__(self, params: dict, today: date | None = None):
+    def __init__(self, params: dict, today: date):
         self.org_ids = list(params["org_ids"])
         self.event_types = list(params["event_types"])
         self.first_day = date.fromisoformat(str(params["start_date"]))
         end = params.get("end_date")
-        self.last_day = date.fromisoformat(str(end)) if end else (today or date.today())
+        self.last_day = date.fromisoformat(str(end)) if end else today
         self.recompute_detection = bool(params.get("recompute_detection"))
         self.allow_removal = bool(params.get("allow_removal"))
         self.environments = list(params["environments"])
@@ -177,8 +188,10 @@ class EventResyncRequest:
             )
 
     @classmethod
-    def from_params(cls, params: dict) -> "EventResyncRequest":
-        return cls(params)
+    def from_context(cls, context: dict) -> "EventResyncRequest":
+        # Every task of a run resolves the default end day the same way, from the run's own date
+        triggered_on = context["dag_run"].logical_date.astimezone(PACIFIC).date()
+        return cls(context["params"], today=triggered_on)
 
     def backfill_range(self) -> tuple[datetime, datetime]:
         return (

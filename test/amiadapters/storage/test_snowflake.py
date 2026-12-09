@@ -588,10 +588,19 @@ class TestSnowflakeStorageSink(BaseTestCase):
 
         self.assertEqual(1, self.snowflake_sink.exec_leak_detection.call_count)
 
+    def assert_qmark_binds(self):
+        """The sink's connection uses paramstyle qmark: binds are ? with a list, never %(name)s with a dict."""
+        for call in self.mock_cursor.execute.call_args_list:
+            sql = call[0][0]
+            self.assertNotIn("%(", sql)
+            if len(call[0]) > 1:
+                self.assertIsInstance(call[0][1], (list, tuple))
+                self.assertEqual(sql.count("?"), len(call[0][1]))
+
     def test_recompute_irrigation_detection__waits_for_the_daily_task_then_calls_the_procedure(
         self,
     ):
-        # The daily task is running at the first check, done at the second
+        # The daily task is running (or due) at the first check, clear at the second
         self.mock_cursor.fetchone.side_effect = [(1,), (0,), ("Recomputed 42 rows",)]
         sleeps = []
 
@@ -604,16 +613,22 @@ class TestSnowflakeStorageSink(BaseTestCase):
 
         self.assertEqual("Recomputed 42 rows", message)
         self.assertEqual(1, len(sleeps))
+        self.assert_qmark_binds()
+        check_sql, check_params = self.mock_cursor.execute.call_args_list[0][0]
+        normalized_check = self.normalize_sql(check_sql).lower()
+        self.assertIn(
+            "from table(cadc_ami.information_schema.task_history(", normalized_check
+        )
+        self.assertIn("state = 'executing'", normalized_check)
+        self.assertIn("state = 'scheduled'", normalized_check)
+        self.assertEqual(
+            ["IRRIGATION_DETECTION_DAILY", "CADC_AMI", "WAVELET", 2], check_params
+        )
         sql, params = self.mock_cursor.execute.call_args_list[-1][0]
-        self.assertIn("call wavelet.recompute_irrigation(", sql)
+        self.assertEqual("call wavelet.recompute_irrigation(?, ?, ?, ?)", sql)
         # The procedure's last day is not recomputed, so it gets the day after the range
         self.assertEqual(
-            {
-                "org_id": "org-id",
-                "first_day": datetime.date(2026, 3, 1),
-                "to_day": datetime.date(2026, 4, 1),
-                "allow_removal": False,
-            },
+            ["org-id", datetime.date(2026, 3, 1), datetime.date(2026, 4, 1), False],
             params,
         )
 
@@ -635,7 +650,7 @@ class TestSnowflakeStorageSink(BaseTestCase):
     ):
         self.mock_cursor.fetchone.return_value = (1,)
 
-        with self.assertRaisesRegex(Exception, "still running"):
+        with self.assertRaisesRegex(Exception, "running or due"):
             self.snowflake_sink.recompute_irrigation_detection(
                 datetime.date(2026, 3, 1),
                 datetime.date(2026, 3, 31),
@@ -656,14 +671,13 @@ class TestSnowflakeStorageSink(BaseTestCase):
             requested_by="manual__2026-12-08",
         )
 
+        self.assert_qmark_binds()
         calls = self.mock_cursor.execute.call_args_list
         self.assertIn(
             "create table if not exists ami_connect.event_resync_requests",
             self.normalize_sql(calls[0][0][0]),
         )
-        rows = [
-            (call[0][1]["environment"], call[0][1]["event_type"]) for call in calls[1:]
-        ]
+        rows = [(call[0][1][0], call[0][1][2]) for call in calls[1:]]
         self.assertEqual(
             [
                 ("dev", "leak"),
@@ -674,17 +688,27 @@ class TestSnowflakeStorageSink(BaseTestCase):
             rows,
         )
         self.assertEqual(
-            {
-                "environment": "dev",
-                "org_id": "org-id",
-                "event_type": "leak",
-                "start_date": datetime.date(2026, 3, 1),
-                "end_date": datetime.date(2026, 3, 31),
-                "allow_mass_delete": False,
-                "reason": "adapter fix",
-                "requested_by": "manual__2026-12-08",
-            },
+            [
+                "dev",
+                "org-id",
+                "leak",
+                datetime.date(2026, 3, 1),
+                datetime.date(2026, 3, 31),
+                False,
+                "adapter fix",
+                "manual__2026-12-08",
+                # A retried run does not add the row again
+                "manual__2026-12-08",
+                "dev",
+                "org-id",
+                "leak",
+            ],
             calls[1][0][1],
+        )
+        self.assertIn(
+            "where not exists ( select 1 from ami_connect.event_resync_requests where requested_by = ? "
+            "and environment = ? and org_id = ? and event_type = ? )",
+            self.normalize_sql(calls[1][0][0]),
         )
 
     def test_event_building_reads_the_production_tables_by_default(self):

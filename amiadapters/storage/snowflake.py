@@ -35,8 +35,12 @@ EVENT_TYPES = ("leak", "irrigation")
 # Recomputing irrigation detection while the daily detection task runs can store an hour twice:
 # both write the detection table (see sql/irrigation_detection_profile.sql)
 DAILY_DETECTION_TASK = "IRRIGATION_DETECTION_DAILY"
+DAILY_DETECTION_TASK_DATABASE = "CADC_AMI"
+DAILY_DETECTION_TASK_SCHEMA = "WAVELET"
+# A recompute does not start while the daily task runs or is due within this many hours
+DETECTION_TASK_MARGIN_HOURS = 2
 DETECTION_TASK_POLL_SECONDS = 60
-DETECTION_TASK_MAX_POLLS = 60
+DETECTION_TASK_MAX_POLLS = 180
 
 
 class RawSnowflakeTableLoader(ABC):
@@ -1219,7 +1223,8 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
     ) -> str:
         """
         Recompute this org's irrigation detection for the Pacific days first_day..last_day with
-        the existing procedure, once the daily detection task is not running.
+        the existing procedure, once the daily detection task is neither running nor due within
+        DETECTION_TASK_MARGIN_HOURS: both write the detection table and can store an hour twice.
 
         The procedure returns a message starting with NOTHING CHANGED, without an error, when it
         would have to remove detection rows and allow_removal is false. That is a failure here.
@@ -1227,34 +1232,41 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
         cursor = self.sink_config.connection().cursor()
         for _ in range(DETECTION_TASK_MAX_POLLS):
             cursor.execute(
-                """
+                f"""
                 select count(*)
-                from table(information_schema.task_history(task_name => %(task)s))
-                where state = 'EXECUTING'
+                from table({DAILY_DETECTION_TASK_DATABASE}.information_schema.task_history(
+                    task_name => ?,
+                    scheduled_time_range_start => dateadd('day', -1, current_timestamp()),
+                    result_limit => 1000
+                ))
+                where database_name = ? and schema_name = ?
+                  and (state = 'EXECUTING'
+                       or (state = 'SCHEDULED'
+                           and scheduled_time <= dateadd('hour', ?, current_timestamp())))
                 """,
-                {"task": DAILY_DETECTION_TASK},
+                [
+                    DAILY_DETECTION_TASK,
+                    DAILY_DETECTION_TASK_DATABASE,
+                    DAILY_DETECTION_TASK_SCHEMA,
+                    DETECTION_TASK_MARGIN_HOURS,
+                ],
             )
             if cursor.fetchone()[0] == 0:
                 break
             logger.info(
-                f"{DAILY_DETECTION_TASK} is running, waiting to recompute {self.org_id}"
+                f"{DAILY_DETECTION_TASK} is running or due soon, waiting to recompute {self.org_id}"
             )
             sleep(DETECTION_TASK_POLL_SECONDS)
         else:
             raise Exception(
-                f"{DAILY_DETECTION_TASK} was still running after {DETECTION_TASK_MAX_POLLS} checks; "
-                f"irrigation detection for {self.org_id} was not recomputed"
+                f"{DAILY_DETECTION_TASK} was running or due within {DETECTION_TASK_MARGIN_HOURS} hours "
+                f"for {DETECTION_TASK_MAX_POLLS} checks; irrigation detection for {self.org_id} was not recomputed"
             )
 
         # The procedure's last day is not itself recomputed
         cursor.execute(
-            "call wavelet.recompute_irrigation(%(org_id)s, %(first_day)s, %(to_day)s, %(allow_removal)s)",
-            {
-                "org_id": self.org_id,
-                "first_day": first_day,
-                "to_day": last_day + timedelta(days=1),
-                "allow_removal": allow_removal,
-            },
+            "call wavelet.recompute_irrigation(?, ?, ?, ?)",
+            [self.org_id, first_day, last_day + timedelta(days=1), allow_removal],
         )
         message = cursor.fetchone()[0]
         if message.startswith("NOTHING CHANGED"):
@@ -1274,7 +1286,8 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
     ):
         """
         Ask the given Wavelet environments to resync this org's events for first_day..last_day
-        (Pacific days, both included): one row per environment and event type.
+        (both included): one row per environment and event type. A retried run does not add the
+        rows it already added.
         """
         cursor = self.sink_config.connection().cursor()
         cursor.execute(f"""
@@ -1298,20 +1311,27 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
                     f"""
                     insert into {EVENT_RESYNC_REQUESTS_TABLE}
                         (environment, org_id, event_type, start_date, end_date, allow_mass_delete, reason, requested_by)
-                    values
-                        (%(environment)s, %(org_id)s, %(event_type)s, %(start_date)s, %(end_date)s,
-                         %(allow_mass_delete)s, %(reason)s, %(requested_by)s)
+                    select ?, ?, ?, ?, ?, ?, ?, ?
+                    from (select 1)
+                    where not exists (
+                        select 1 from {EVENT_RESYNC_REQUESTS_TABLE}
+                        where requested_by = ? and environment = ? and org_id = ? and event_type = ?
+                    )
                     """,
-                    {
-                        "environment": environment,
-                        "org_id": self.org_id,
-                        "event_type": event_type,
-                        "start_date": first_day,
-                        "end_date": last_day,
-                        "allow_mass_delete": allow_mass_delete,
-                        "reason": reason,
-                        "requested_by": requested_by,
-                    },
+                    [
+                        environment,
+                        self.org_id,
+                        event_type,
+                        first_day,
+                        last_day,
+                        allow_mass_delete,
+                        reason,
+                        requested_by,
+                        requested_by,
+                        environment,
+                        self.org_id,
+                        event_type,
+                    ],
                 )
         logger.info(
             f"Requested a {'/'.join(event_types)} resync of {self.org_id} from {first_day} to {last_day} "
