@@ -100,6 +100,7 @@ if checks:
 demo_data_dag_factory(
     WATER_TOWN,
     config.sinks(),
+    config.should_run_post_processor(),
     schedule=DEMO_DATA_SCHEDULE,
     on_failure_sns_notifier=on_failure_sns_notifier,
 )

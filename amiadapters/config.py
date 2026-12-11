@@ -472,6 +472,9 @@ class AMIAdapterConfiguration:
     def sinks(self) -> List:
         return self._sinks
 
+    def should_run_post_processor(self) -> bool:
+        return self._pipeline_configuration.should_run_post_processor
+
     def task_output_controller(self):
         return self._task_output_controller
 

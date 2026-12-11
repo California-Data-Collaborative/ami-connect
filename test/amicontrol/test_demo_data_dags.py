@@ -1,4 +1,4 @@
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 
 from amicontrol.dags.demo_data_dags import (
     DEMO_DATA_SCHEDULE,
@@ -14,38 +14,59 @@ def sink_of_type(type):
     return sink
 
 
+def build(sinks, should_run_post_processor=True):
+    return demo_data_dag_factory(
+        WATER_TOWN, sinks, should_run_post_processor, DEMO_DATA_SCHEDULE, None
+    )
+
+
 class TestDemoDataDag(BaseTestCase):
 
     def test_one_snowflake_sink_builds_the_dag(self):
-        dag = demo_data_dag_factory(
-            WATER_TOWN, [sink_of_type("snowflake")], DEMO_DATA_SCHEDULE, None
-        )
+        dag = build([sink_of_type("snowflake")])
         self.assertEqual("WATERTOWNWATERDISTRICT-demo-data-dag", dag.dag_id)
         self.assertEqual(
             {"copy_readings", "detect_irrigation", "post_process"}, set(dag.task_ids)
         )
         self.assertEqual(
-            {"detect_irrigation", "post_process"},
-            dag.get_task("copy_readings").downstream_task_ids,
+            {"detect_irrigation"}, dag.get_task("copy_readings").downstream_task_ids
         )
         self.assertEqual(
             {"post_process"}, dag.get_task("detect_irrigation").downstream_task_ids
         )
 
     def test_no_dag_without_exactly_one_snowflake_sink(self):
-        self.assertIsNone(
-            demo_data_dag_factory(WATER_TOWN, [], DEMO_DATA_SCHEDULE, None)
-        )
-        self.assertIsNone(
-            demo_data_dag_factory(
-                WATER_TOWN,
-                [sink_of_type("snowflake"), sink_of_type("snowflake")],
-                DEMO_DATA_SCHEDULE,
-                None,
-            )
-        )
+        self.assertIsNone(build([]))
+        self.assertIsNone(build([sink_of_type("snowflake"), sink_of_type("snowflake")]))
 
     def test_runs_away_from_the_detection_task_and_the_meter_read_dags(self):
         minute, hour = (int(p) for p in DEMO_DATA_SCHEDULE.split()[:2])
         # 06:00 Pacific is 13:00 or 14:00 UTC; the meter read DAGs start from 12:00 UTC
         self.assertLess(hour * 60 + minute, 12 * 60)
+
+    @patch("amicontrol.dags.demo_data_dags.DemoDataExtender")
+    def test_the_post_processor_runs_when_post_processors_are_on(self, extender_class):
+        dag = build([sink_of_type("snowflake")], should_run_post_processor=True)
+        dag.get_task("post_process").python_callable(dag_run=MagicMock(run_id="r"))
+        extender_class.return_value.post_process.assert_called_once_with("r")
+
+    @patch("amicontrol.dags.demo_data_dags.DemoDataExtender")
+    def test_the_post_processor_is_skipped_when_post_processors_are_off(
+        self, extender_class
+    ):
+        dag = build([sink_of_type("snowflake")], should_run_post_processor=False)
+        dag.get_task("post_process").python_callable(dag_run=MagicMock(run_id="r"))
+        extender_class.return_value.post_process.assert_not_called()
+
+    @patch("amicontrol.dags.demo_data_dags.DemoDataExtender")
+    def test_the_job_uses_the_production_meters_table_and_procedure(
+        self, extender_class
+    ):
+        dag = build([sink_of_type("snowflake")])
+        dag.get_task("copy_readings").python_callable()
+        args = extender_class.call_args.args
+        self.assertEqual(WATER_TOWN, args[0])
+        self.assertEqual(
+            ("ami_connect.meters", "wavelet.recompute_irrigation"), args[2:]
+        )
+        extender_class.return_value.copy_readings.assert_called_once_with()
