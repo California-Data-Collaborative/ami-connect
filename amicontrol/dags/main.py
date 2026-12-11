@@ -10,6 +10,11 @@ from amiadapters.config import AMIAdapterConfiguration
 from amiadapters.configuration.env import set_global_aws_region
 from amicontrol.dags.administration_dags import log_cleanup_dag_factory
 from amicontrol.dags.data_quality_check_dags import data_quality_check_dag_factory
+from amicontrol.dags.demo_data_dags import (
+    DEMO_DATA_SCHEDULE,
+    WATER_TOWN,
+    demo_data_dag_factory,
+)
 from amicontrol.dags.meter_read_dags import (
     ami_control_dag_factory,
     manual_run_params,
@@ -88,6 +93,16 @@ if checks:
         schedule="0 4 * * *",
         on_failure_sns_notifier=on_failure_sns_notifier,
     )
+
+#######################################################
+# Demo agency data DAG
+#######################################################
+demo_data_dag_factory(
+    WATER_TOWN,
+    config.sinks(),
+    schedule=DEMO_DATA_SCHEDULE,
+    on_failure_sns_notifier=on_failure_sns_notifier,
+)
 
 #######################################################
 # Log cleanup DAG
