@@ -66,6 +66,8 @@ ALTER TABLE CADC_AMI.WAVELET.GLOBAL_IRRIGATION_DETECTION ADD COLUMN IF NOT EXIST
 
 -- 3a. The agencies the detection runs for, each with its override: a jump of at least this size above the meter's
 --     baseline counts as irrigation whatever the season. Same values as the list the procedure carried until now.
+--     WATERTOWNWATERDISTRICT is the demo agency: its readings are copied forward from its 2025 readings, not
+--     loaded by an adapter.
 CREATE OR REPLACE FUNCTION CADC_AMI.WAVELET.IRRIGATION_DISTRICT_OVERRIDES()
 RETURNS TABLE (ORG VARCHAR, OVERRIDE FLOAT)
 AS
@@ -77,7 +79,8 @@ $$
     SELECT 'cadc_crescent',       19.0::FLOAT UNION ALL
     SELECT 'cadc_hills',          22.0::FLOAT UNION ALL
     SELECT 'cadc_roseville',      25.0::FLOAT UNION ALL
-    SELECT 'cadc_south_tahoe',    21.0::FLOAT
+    SELECT 'cadc_south_tahoe',    21.0::FLOAT UNION ALL
+    SELECT 'WATERTOWNWATERDISTRICT', 12.0::FLOAT
 $$;
 
 -- 3b. The row rule of DETECT_IRRIGATION_V4, for one reading and its meter's profile. The hour is a spike when the
