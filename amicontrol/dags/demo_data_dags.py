@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 
 from airflow.decorators import dag, task
@@ -66,6 +66,10 @@ def demo_data_dag_factory(
         tags=["ami"],
         default_args={
             "on_failure_callback": on_failure_sns_notifier,
+            # Each step works from the tables and is safe to repeat, so a passing Snowflake or network failure is
+            # retried instead of costing the demo a day
+            "retries": 3,
+            "retry_delay": timedelta(minutes=5),
         },
     )
     def demo_data_dag():

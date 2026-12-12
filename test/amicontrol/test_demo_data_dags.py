@@ -35,6 +35,11 @@ class TestDemoDataDag(BaseTestCase):
             {"post_process"}, dag.get_task("detect_irrigation").downstream_task_ids
         )
 
+    def test_a_failed_step_is_retried(self):
+        dag = build([sink_of_type("snowflake")])
+        for task_id in ("copy_readings", "detect_irrigation", "post_process"):
+            self.assertEqual(3, dag.get_task(task_id).retries)
+
     def test_no_dag_without_exactly_one_snowflake_sink(self):
         self.assertIsNone(build([]))
         self.assertIsNone(build([sink_of_type("snowflake"), sink_of_type("snowflake")]))

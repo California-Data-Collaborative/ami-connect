@@ -83,7 +83,9 @@ class DemoDataExtender:
 
     def copy_readings(self, now: datetime = None):
         """
-        Copy the base year's readings into every day after the last loaded day up to yesterday.
+        Copy the base year's readings into every day after the last loaded day up to yesterday. The last loaded
+        day is looked for among the days that are over, so a reading dated today or later does not make the
+        days before it look loaded.
         """
         today = pacific_date(now)
         cur = self.sink.sink_config.connection().cursor()
@@ -92,6 +94,7 @@ class DemoDataExtender:
             from {self.readings_table}
             where org_id = '{self.agency.org_id}'
             and flowtime >= dateadd(day, -{LAST_LOADED_LOOKBACK_DAYS}, current_timestamp())
+            and flowtime < {midnight(today)}
         """)
         row = cur.fetchone()
         if not row or not row[0]:

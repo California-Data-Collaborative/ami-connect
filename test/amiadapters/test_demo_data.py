@@ -181,6 +181,15 @@ class TestCopyReadings(BaseTestCase):
         extender.copy_readings(NOW)
         self.assertEqual([], cursor.started_with("insert"))
 
+    def test_the_last_loaded_day_is_looked_for_among_the_days_that_are_over(self):
+        cursor = FakeCursor([(LAST_LOADED, ("2026-12-11",))])
+        extender, _ = extender_with(cursor)
+        extender.copy_readings(NOW)
+        self.assertIn(
+            "and flowtime < timestamp_tz_from_parts(2026, 12, 12, 0, 0, 0, 0, 'America/Los_Angeles')",
+            cursor.started_with(LAST_LOADED)[0],
+        )
+
     def test_existing_readings_in_the_range_stop_the_copy(self):
         cursor = FakeCursor([(LAST_LOADED, ("2026-12-10",)), (EXISTING, (5,))])
         extender, _ = extender_with(cursor)
