@@ -973,8 +973,8 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         self.assertEqual([0], [row[2] for row in without_flowtime])
 
     def test_district_list_as_shipped(self):
-        # Eight agencies; Long Beach has the lowest override and Roseville the highest
-        self.assertEqual((8, 8, 9.0, 25.0), self.shipped_districts)
+        # Eight agencies and the demo agency; Long Beach has the lowest override and Roseville the highest
+        self.assertEqual((9, 9, 9.0, 25.0), self.shipped_districts)
 
     def test_failed_profile_renewal_still_writes_the_rows_and_then_fails_the_run(self):
         self.assertIsNotNone(self.failed_renewal_error)
