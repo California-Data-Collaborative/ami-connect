@@ -15,6 +15,7 @@ from amicontrol.dags.demo_data_dags import (
     WATER_TOWN,
     demo_data_dag_factory,
 )
+from amicontrol.dags.event_resync_dags import event_resync_dag_factory
 from amicontrol.dags.meter_read_dags import (
     ami_control_dag_factory,
     manual_run_params,
@@ -82,6 +83,11 @@ for backfill in backfills:
         on_failure_sns_notifier,
         backfill_params=backfill,
     )
+
+#######################################################
+# Event resync DAG: rebuild events for a range and ask Wavelet to resync them
+#######################################################
+event_resync_dag_factory(utility_adapters, on_failure_sns_notifier)
 
 #######################################################
 # Data quality check DAG

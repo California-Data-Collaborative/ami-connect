@@ -1,0 +1,146 @@
+import datetime
+from unittest.mock import MagicMock
+
+from amiadapters.storage.snowflake import SnowflakeStorageSink
+from amicontrol.dags.event_resync_dags import (
+    EventResyncRequest,
+    event_resync_dag_factory,
+)
+from test.base_test_case import BaseTestCase
+
+TODAY = datetime.date(2026, 12, 8)
+
+
+def params(**overrides) -> dict:
+    return {
+        "org_ids": ["org-a"],
+        "event_types": ["leak", "irrigation"],
+        "start_date": "2026-03-01",
+        "end_date": "2026-03-31",
+        "recompute_detection": False,
+        "allow_removal": False,
+        "environments": ["dev"],
+        "handoff_only": False,
+        "allow_mass_delete": False,
+        "reason": "adapter fix",
+        **overrides,
+    }
+
+
+def adapter_with_sink(org_id: str) -> tuple[MagicMock, MagicMock]:
+    sink = MagicMock(spec=SnowflakeStorageSink)
+    adapter = MagicMock()
+    adapter.org_id = org_id
+    adapter.storage_sinks = [sink]
+    return adapter, sink
+
+
+class TestEventResyncRequest(BaseTestCase):
+
+    def test_end_date_defaults_to_the_pacific_day_the_run_was_triggered(self):
+        dag_run = MagicMock()
+        # 03:00 UTC on 12/8 is still 12/7 in Pacific time
+        dag_run.logical_date = datetime.datetime(
+            2026, 12, 8, 3, tzinfo=datetime.timezone.utc
+        )
+        request = EventResyncRequest.from_context(
+            {"params": params(end_date=None), "dag_run": dag_run}
+        )
+        self.assertEqual(datetime.date(2026, 12, 7), request.last_day)
+
+    def test_start_after_end_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "after end_date"):
+            EventResyncRequest(params(start_date="2026-04-01"), today=TODAY)
+
+    def test_detection_recompute_needs_irrigation(self):
+        with self.assertRaisesRegex(ValueError, "only applies to irrigation"):
+            EventResyncRequest(
+                params(event_types=["leak"], recompute_detection=True), today=TODAY
+            )
+
+
+class TestEventResyncDag(BaseTestCase):
+
+    def setUp(self):
+        self.adapter, self.sink = adapter_with_sink("org-a")
+        other_adapter, self.other_sink = adapter_with_sink("org-b")
+        self.dag = event_resync_dag_factory([self.adapter, other_adapter], None)
+
+    def run_task(self, task_id: str, **overrides):
+        dag_run = MagicMock()
+        dag_run.run_id = "manual__2026-12-08"
+        dag_run.logical_date = datetime.datetime(
+            2026, 12, 8, 18, tzinfo=datetime.timezone.utc
+        )
+        self.dag.get_task(task_id).python_callable(
+            params=params(**overrides), dag_run=dag_run
+        )
+
+    def test_tasks_run_in_order(self):
+        self.assertEqual("event-resync", self.dag.dag_id)
+        self.assertIsNone(self.dag.schedule_interval)
+        self.assertEqual(
+            {"rebuild_events"},
+            self.dag.get_task("recompute_detection").downstream_task_ids,
+        )
+        self.assertEqual(
+            {"request_wavelet_resync"},
+            self.dag.get_task("rebuild_events").downstream_task_ids,
+        )
+
+    def test_org_ids_are_limited_to_configured_orgs(self):
+        self.assertEqual(
+            ["org-a", "org-b"],
+            self.dag.params.get_param("org_ids").schema["items"]["enum"],
+        )
+
+    def test_recompute_detection_only_when_asked(self):
+        self.run_task("recompute_detection")
+        self.sink.recompute_irrigation_detection.assert_not_called()
+
+        self.run_task(
+            "recompute_detection", recompute_detection=True, allow_removal=True
+        )
+        self.sink.recompute_irrigation_detection.assert_called_once_with(
+            datetime.date(2026, 3, 1), datetime.date(2026, 3, 31), True
+        )
+        self.other_sink.recompute_irrigation_detection.assert_not_called()
+
+    def test_rebuild_events_backfills_each_requested_type(self):
+        self.run_task("rebuild_events", event_types=["irrigation"])
+
+        self.sink.backfill_leak_detection.assert_not_called()
+        self.sink.backfill_irrigation_detection.assert_called_once_with(
+            "manual__2026-12-08",
+            datetime.datetime(2026, 3, 1),
+            datetime.datetime(2026, 3, 31),
+        )
+
+    def test_handoff_only_skips_the_recompute_and_the_rebuild(self):
+        overrides = {
+            "handoff_only": True,
+            "recompute_detection": True,
+            "environments": ["staging"],
+        }
+        self.run_task("recompute_detection", **overrides)
+        self.run_task("rebuild_events", **overrides)
+        self.run_task("request_wavelet_resync", **overrides)
+
+        self.sink.recompute_irrigation_detection.assert_not_called()
+        self.sink.backfill_leak_detection.assert_not_called()
+        self.sink.backfill_irrigation_detection.assert_not_called()
+        self.sink.request_event_resync.assert_called_once_with(
+            ["staging"],
+            ["leak", "irrigation"],
+            datetime.date(2026, 3, 1),
+            datetime.date(2026, 3, 31),
+            False,
+            "adapter fix",
+            requested_by="manual__2026-12-08",
+        )
+
+    def test_every_requested_org_gets_a_request(self):
+        self.run_task("request_wavelet_resync", org_ids=["org-a", "org-b"])
+
+        self.sink.request_event_resync.assert_called_once()
+        self.other_sink.request_event_resync.assert_called_once()
