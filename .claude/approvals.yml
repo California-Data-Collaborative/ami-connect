@@ -15,17 +15,24 @@ rules:
     override:
       - if: "claude/code_review(level=deep) = pass AND repo/fable_review = pass"
         verdict: { claude: approves, seats: 1 }
-  - purpose: "The merge gate, the workflows, the deploy setup and the dependency list always need a CaDC approver."
+  - purpose: "The merge gate, the workflows, the deploy setup, the dependency list and the files the test check rests on always need a CaDC approver."
     paths:
       - ".github/**"
       - "**/.claude/**"
       - "**/REVIEW.md"
       - "**/CLAUDE.md"
       - "**/AGENTS.md"
+      - "**/CODEOWNERS"
+      - "**/.gitattributes"
+      - "**/.gitmodules"
       - ".mcp.json"
       - "amideploy/**"
-      - "deploy.sh"
-      - "requirements.txt"
+      - "**/*.sh"
+      - "**/requirements*.txt"
+      - "test/**/__init__.py"
+      - "test/base_test_case.py"
+      - "test/amicontrol/test_dag_folder_loads.py"
+      - "test/amicontrol/dag_folder_check.py"
     nested: inherit
     verdict:
       claude: comments
