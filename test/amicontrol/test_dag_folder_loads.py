@@ -51,28 +51,37 @@ class TestDagFolderLoads(BaseTestCase):
     in a process of its own as Airflow does, with a configuration that has one source of each
     type in this repo.
 
-    Out of its reach: adapters loaded from outside this repo, and package versions on the
-    server that differ from the ones installed here.
+    Out of its reach: adapters loaded from outside this repo, package versions on the server
+    that differ from the ones installed here, and the read of the configuration from
+    Snowflake and AWS, which is replaced here by a read from YAML files.
     """
 
     # Show the whole difference when the DAG list changes
     maxDiff = None
 
     def test_dag_folder_loads_as_deployed(self):
-        with tempfile.TemporaryDirectory() as root:
+        with (
+            tempfile.TemporaryDirectory() as root,
+            tempfile.TemporaryDirectory() as config_folder,
+        ):
             shutil.copytree(REPO_ROOT / "amiadapters", Path(root) / "amiadapters")
             dags_folder = Path(root) / "amicontrol" / "dags"
             shutil.copytree(REPO_ROOT / "amicontrol" / "dags", dags_folder)
-            config_yaml, secrets_yaml = self._write_configuration(Path(root))
+            # Kept outside the copy: the server has no configuration file among the code
+            config_yaml, secrets_yaml = self._write_configuration(Path(config_folder))
 
             env = {
                 **os.environ,
-                "AIRFLOW_HOME": str(Path(root) / "airflow_home"),
+                "AIRFLOW_HOME": str(Path(config_folder) / "airflow_home"),
                 # As on the server, where Airflow puts the DAG folder on the path
                 "AIRFLOW__CORE__DAGS_FOLDER": str(dags_folder),
+                # The adapters create AWS clients, which would look for credentials
+                "AWS_EC2_METADATA_DISABLED": "true",
             }
-            # The copy, not this checkout, is what the DAG files import from
-            env.pop("PYTHONPATH", None)
+            # The copy, not this checkout, is what the DAG files import from; and no AWS
+            # profile of this machine decides whether the folder loads
+            for name in ["PYTHONPATH", "AWS_PROFILE", "AMI_CONNECT__AWS_PROFILE"]:
+                env.pop(name, None)
 
             errors = {}
             dag_ids = []

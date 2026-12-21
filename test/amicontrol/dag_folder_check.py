@@ -6,8 +6,10 @@ ids.
 Run by test_dag_folder_loads.py once per file, each time in its own process, as Airflow
 parses each file in its own process: nothing from this repo is imported before the file is.
 The one exception is main.py, which needs a configuration. It gets a real
-AMIAdapterConfiguration built from YAML files, so it runs the same adapter and configuration
-code it runs on the server; only the Snowflake connection is replaced. No Snowflake, no AWS.
+AMIAdapterConfiguration, so it runs the same adapter and configuration code it runs on the
+server, with two things replaced: the configuration is read from YAML files where the server
+reads it from Snowflake and AWS, and the Snowflake connection is a stand-in. No Snowflake,
+no AWS.
 
 Usage: dag_folder_check.py <copy root> <file in amicontrol/dags> [<config yaml> <secrets yaml>]
 """
