@@ -34,7 +34,16 @@ Here are the adapters in this project:
 
 ## Development
 
-Contributions should be reviewed and approved via a Pull Request to the `main` branch. Please squash commits when you merge your PR.
+Contributions go through a pull request to the `main` branch. Please squash commits when you merge your PR.
+
+A pull request can merge when its `lint`, `test` and `Claude Approvals` checks pass. `Claude Approvals` follows the policy in [.claude/approvals.yml](./.claude/approvals.yml):
+
+- Two automated reviews read each pull request: Claude Code Review, and a second review defined in [.claude/classifiers/fable_review](./.claude/classifiers/fable_review/def.yml). When both pass, Claude approves the pull request and its author can merge it.
+- When either review reports a problem, the pull request waits for a CaDC approver. Pushing a fix runs the reviews again. Resolving a review thread does not close a finding.
+- A change to the policy, the review instructions, the workflows, the deploy setup, the dependency list or the files the `test` check rests on always waits for a CaDC approver.
+- On a pull request from a fork, the reviews run after someone with write access has read the change and commented `@claude approvals rerun` with the latest commit's full SHA, and the pull request needs an approval from a maintainer other than its author.
+
+The check's summary on the pull request says what it is waiting for.
 
 This is a Python 3.12 project. To set up your local python environment, create a virtual environment with:
 
