@@ -8,6 +8,7 @@ from amicontrol.dags.event_resync_dags import (
 )
 from test.base_test_case import BaseTestCase
 
+# A fixed date, so the tests do not depend on the day they run.
 TODAY = datetime.date(2026, 12, 8)
 
 
