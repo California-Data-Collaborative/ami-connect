@@ -1,0 +1,9 @@
+[Unit]
+Description=Look every five minutes for a new ami-connect version to deploy
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
