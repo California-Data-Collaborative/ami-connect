@@ -349,3 +349,34 @@ class TestLoadTransformed(BaseTestCase):
 
         self.assertIn("remove-backfill", str(cm.exception))
         self.sink.store_transformed.assert_not_called()
+
+
+class TestPostProcess(BaseTestCase):
+
+    def setUp(self):
+        self.adapter = Beacon360Adapter(
+            api_user="user",
+            api_password="pass",
+            use_cache=False,
+            pipeline_configuration=self.TEST_PIPELINE_CONFIGURATION,
+            org_id="test-org",
+            org_timezone=pytz.timezone("Europe/Rome"),
+            configured_task_output_controller=self.TEST_TASK_OUTPUT_CONTROLLER_CONFIGURATION,
+            configured_metrics=self.TEST_METRICS_CONFIGURATION,
+            configured_sinks=[],
+        )
+        self.sink = MagicMock()
+        self.adapter.storage_sinks = [self.sink]
+        self.range_start = datetime(2026, 1, 1, tzinfo=pytz.UTC)
+        self.range_end = datetime(2026, 1, 3, tzinfo=pytz.UTC)
+
+    def test_post_process__runs_sink_post_processor_over_the_last_30_days(self):
+        before = datetime.today()
+        self.adapter.post_process("run-1", self.range_start, self.range_end)
+        after = datetime.today()
+
+        self.sink.exec_postprocessor.assert_called_once()
+        run_id, start, end = self.sink.exec_postprocessor.call_args.args
+        self.assertEqual("run-1", run_id)
+        self.assertEqual(timedelta(days=30), end - start)
+        self.assertTrue(before <= end <= after)
