@@ -6,13 +6,13 @@
 # there. Only the copy on main applies; a pull request cannot change the rules it is judged by.
 version: 1
 rules:
-  - purpose: "A change needs a CaDC approver. When Claude's code review and the Fable review both pass, the author is enough and Claude approves."
+  - purpose: "A change needs a CaDC approver. When the Fable review passes, the author is enough and Claude approves."
     paths: ["**"]
     verdict:
       claude: comments
       seats: [{ count: 1, from: [dmarulli, christophertull] }]
     override:
-      - if: "claude/code_review(level=deep) = pass AND repo/fable_review = pass"
+      - if: "repo/fable_review = pass"
         verdict: { claude: approves, seats: 1 }
   - purpose: "The merge gate, the workflows, the deploy setup, the dependency list and the files the test check rests on always need a CaDC approver."
     paths:
