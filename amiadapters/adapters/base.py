@@ -257,7 +257,7 @@ class BaseAMIAdapter(ABC):
                 for sink in self.storage_sinks:
                     sink_post_process_end_date = datetime.today()
                     sink_post_process_start_date = (
-                        sink_post_process_end_date - timedelta(days=30)
+                        sink_post_process_end_date - timedelta(days=3)
                     )
                     logger.info(
                         f"Running post processor for sink {sink.__class__.__name__} from {sink_post_process_start_date} to {sink_post_process_end_date}"
