@@ -6,7 +6,7 @@ version: 1
 description: "Would a careful reviewer let this change run on the production Airflow server unread by anyone else?"
 model: claude-fable-5-2
 tools: [code, findings]
-budget: { time: 1800, cost: 10 }
+budget: { time: 1500, cost: 10 }
 prompt: |
   You are reviewing a pull request to ami-connect before it merges. A merge into main reaches
   the production Airflow server without anyone else reading it, so your answer decides
