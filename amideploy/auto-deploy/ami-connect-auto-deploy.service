@@ -1,0 +1,9 @@
+[Unit]
+Description=Deploy ami-connect's main branch when it is safe to
+
+[Service]
+Type=oneshot
+User=ec2-user
+ExecStart=/home/ec2-user/auto-deploy/auto-deploy.sh
+# A run can load the DAG folder up to four times, at up to five minutes each
+TimeoutStartSec=1800

@@ -158,6 +158,9 @@ Finally, for systems that rely on a privately hosted [Neptune adapter](./docs/ad
 AMI_CONNECT_NEPTUNE_REPO_URL=git@github.com:<my github org>/ami-connect-neptune-adapter.git sh deploy.sh <my profile name>
 ```
 
+A server can also deploy the `main` branch by itself, a few minutes after each merge: see
+[amideploy/auto-deploy](./amideploy/auto-deploy/README.md).
+
 ### Run Airflow application locally (rarely necessary)
 
 We use Apache Airflow to orchestrate our data pipeline. The Airflow code is in the `amicontrol` package.
