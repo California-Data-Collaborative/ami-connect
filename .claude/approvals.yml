@@ -5,7 +5,6 @@
 # A merge into main reaches CaDC's production Airflow server, so this file decides what runs
 # there. Only the copy on main applies; a pull request cannot change the rules it is judged by.
 version: 1
-mode: observe
 rules:
   - purpose: "A change needs a CaDC approver. When Claude's code review and the Fable review both pass, the author is enough and Claude approves."
     paths: ["**"]
