@@ -29,6 +29,7 @@ rules:
       - "amideploy/**"
       - "**/*.sh"
       - "**/requirements*.txt"
+      - "test/__init__.py"
       - "test/**/__init__.py"
       - "test/base_test_case.py"
       - "test/amicontrol/test_dag_folder_loads.py"
