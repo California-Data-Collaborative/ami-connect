@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import List
 
 import pytz
@@ -15,6 +15,11 @@ from amiadapters.storage.snowflake import (
 )
 
 PACIFIC = pytz.timezone("America/Los_Angeles")
+
+# The daily runs rewrite only the last 30 days of events (BaseAMIAdapter.post_process). A rebuild
+# that ends before that leaves an event crossing its last day cut in two, and no later run joins it.
+# The limit keeps two days in hand, for a rebuild that finishes a day or two after it was triggered.
+MAX_END_DATE_AGE_DAYS = 28
 
 
 def event_resync_params(org_ids: List[str]) -> dict:
@@ -47,9 +52,10 @@ def event_resync_params(org_ids: List[str]) -> dict:
             type=["null", "string"],
             format="date",
             description=(
-                "Last day, YYYY-MM-DD. Defaults to the day the run was triggered, in Pacific time. Run "
-                "through today, or at least to 31 days ago: "
-                "an irrigation event crossing the last day stays cut there until a daily run covers it."
+                "Last day, YYYY-MM-DD. Defaults to the day the run was triggered, in Pacific time. "
+                f"Unless handoff_only, it must be within the last {MAX_END_DATE_AGE_DAYS} days: an event "
+                "crossing the last day stays cut there until a daily run rewrites it, and the daily "
+                "runs rewrite only the last 30 days."
             ),
         ),
         "recompute_detection": Param(
@@ -113,6 +119,9 @@ def event_resync_dag_factory(
         schedule=None,
         params=event_resync_params(sorted(adapters_by_org)),
         catchup=False,
+        # One run at a time: a later run waits its turn, so this DAG never takes more than one
+        # task slot from the daily runs
+        max_active_runs=1,
         start_date=datetime(2024, 1, 1),
         tags=["ami"],
         default_args={
@@ -181,6 +190,14 @@ class EventResyncRequest:
         if self.first_day > self.last_day:
             raise ValueError(
                 f"start_date {self.first_day} is after end_date {self.last_day}"
+            )
+        if not self.handoff_only and self.last_day < today - timedelta(
+            days=MAX_END_DATE_AGE_DAYS
+        ):
+            raise ValueError(
+                f"end_date {self.last_day} is more than {MAX_END_DATE_AGE_DAYS} days before {today}: "
+                "an event crossing it would stay cut in two. Leave end_date empty to rebuild "
+                "through today."
             )
         if self.recompute_detection and "irrigation" not in self.event_types:
             raise ValueError(
