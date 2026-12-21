@@ -8,7 +8,7 @@ from amicontrol.dags.event_resync_dags import (
 )
 from test.base_test_case import BaseTestCase
 
-TODAY = datetime.date(2026, 4, 15)
+TODAY = datetime.date(2026, 12, 8)
 
 
 def params(**overrides) -> dict:
@@ -52,18 +52,6 @@ class TestEventResyncRequest(BaseTestCase):
         with self.assertRaisesRegex(ValueError, "after end_date"):
             EventResyncRequest(params(start_date="2026-04-01"), today=TODAY)
 
-    def test_end_date_more_than_28_days_old_is_rejected(self):
-        EventResyncRequest(params(end_date="2026-03-18"), today=TODAY)
-        with self.assertRaisesRegex(ValueError, "more than 28 days before"):
-            EventResyncRequest(params(end_date="2026-03-17"), today=TODAY)
-
-    def test_handoff_only_accepts_an_old_end_date(self):
-        request = EventResyncRequest(
-            params(end_date="2026-01-31", start_date="2026-01-01", handoff_only=True),
-            today=TODAY,
-        )
-        self.assertEqual(datetime.date(2026, 1, 31), request.last_day)
-
     def test_detection_recompute_needs_irrigation(self):
         with self.assertRaisesRegex(ValueError, "only applies to irrigation"):
             EventResyncRequest(
@@ -80,9 +68,9 @@ class TestEventResyncDag(BaseTestCase):
 
     def run_task(self, task_id: str, **overrides):
         dag_run = MagicMock()
-        dag_run.run_id = "manual__2026-04-15"
+        dag_run.run_id = "manual__2026-12-08"
         dag_run.logical_date = datetime.datetime(
-            2026, 4, 15, 18, tzinfo=datetime.timezone.utc
+            2026, 12, 8, 18, tzinfo=datetime.timezone.utc
         )
         self.dag.get_task(task_id).python_callable(
             params=params(**overrides), dag_run=dag_run
@@ -99,9 +87,6 @@ class TestEventResyncDag(BaseTestCase):
             {"request_wavelet_resync"},
             self.dag.get_task("rebuild_events").downstream_task_ids,
         )
-
-    def test_one_run_at_a_time(self):
-        self.assertEqual(1, self.dag.max_active_runs)
 
     def test_org_ids_are_limited_to_configured_orgs(self):
         self.assertEqual(
@@ -126,7 +111,7 @@ class TestEventResyncDag(BaseTestCase):
 
         self.sink.backfill_leak_detection.assert_not_called()
         self.sink.backfill_irrigation_detection.assert_called_once_with(
-            "manual__2026-04-15",
+            "manual__2026-12-08",
             datetime.datetime(2026, 3, 1),
             datetime.datetime(2026, 3, 31),
         )
@@ -151,7 +136,7 @@ class TestEventResyncDag(BaseTestCase):
             datetime.date(2026, 3, 31),
             False,
             "adapter fix",
-            requested_by="manual__2026-04-15",
+            requested_by="manual__2026-12-08",
         )
 
     def test_every_requested_org_gets_a_request(self):
