@@ -52,10 +52,10 @@ class TestEventResyncRequest(BaseTestCase):
         with self.assertRaisesRegex(ValueError, "after end_date"):
             EventResyncRequest(params(start_date="2026-04-01"), today=TODAY)
 
-    def test_end_date_more_than_30_days_old_is_rejected(self):
-        EventResyncRequest(params(end_date="2026-03-16"), today=TODAY)
-        with self.assertRaisesRegex(ValueError, "more than 30 days before"):
-            EventResyncRequest(params(end_date="2026-03-15"), today=TODAY)
+    def test_end_date_more_than_28_days_old_is_rejected(self):
+        EventResyncRequest(params(end_date="2026-03-18"), today=TODAY)
+        with self.assertRaisesRegex(ValueError, "more than 28 days before"):
+            EventResyncRequest(params(end_date="2026-03-17"), today=TODAY)
 
     def test_handoff_only_accepts_an_old_end_date(self):
         request = EventResyncRequest(

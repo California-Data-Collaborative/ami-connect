@@ -18,7 +18,8 @@ PACIFIC = pytz.timezone("America/Los_Angeles")
 
 # The daily runs rewrite only the last 30 days of events (BaseAMIAdapter.post_process). A rebuild
 # that ends before that leaves an event crossing its last day cut in two, and no later run joins it.
-DAILY_REWRITE_DAYS = 30
+# The limit keeps two days in hand, for a rebuild that finishes a day or two after it was triggered.
+MAX_END_DATE_AGE_DAYS = 28
 
 
 def event_resync_params(org_ids: List[str]) -> dict:
@@ -52,9 +53,9 @@ def event_resync_params(org_ids: List[str]) -> dict:
             format="date",
             description=(
                 "Last day, YYYY-MM-DD. Defaults to the day the run was triggered, in Pacific time. "
-                f"Unless handoff_only, it must be within the last {DAILY_REWRITE_DAYS} days: an event "
+                f"Unless handoff_only, it must be within the last {MAX_END_DATE_AGE_DAYS} days: an event "
                 "crossing the last day stays cut there until a daily run rewrites it, and the daily "
-                f"runs rewrite only the last {DAILY_REWRITE_DAYS} days."
+                "runs rewrite only the last 30 days."
             ),
         ),
         "recompute_detection": Param(
@@ -191,10 +192,10 @@ class EventResyncRequest:
                 f"start_date {self.first_day} is after end_date {self.last_day}"
             )
         if not self.handoff_only and self.last_day < today - timedelta(
-            days=DAILY_REWRITE_DAYS
+            days=MAX_END_DATE_AGE_DAYS
         ):
             raise ValueError(
-                f"end_date {self.last_day} is more than {DAILY_REWRITE_DAYS} days before {today}: "
+                f"end_date {self.last_day} is more than {MAX_END_DATE_AGE_DAYS} days before {today}: "
                 "an event crossing it would stay cut in two. Leave end_date empty to rebuild "
                 "through today."
             )
