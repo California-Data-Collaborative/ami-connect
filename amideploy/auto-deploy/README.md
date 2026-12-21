@@ -14,10 +14,11 @@ A systemd timer runs the script every five minutes. Each run:
 3. Refuses the version if `requirements.txt` or `amideploy/deploy` changed. Those need a
    deploy with restart: `bash ./deploy.sh <environment> restart`. It also refuses a version
    that changes `sql/`: someone has to run the new SQL against Snowflake first, and then
-   deploy by hand with `bash ./deploy.sh <environment>`.
+   deploy by hand with `bash ./deploy.sh <environment>`. Either one holds every later version
+   as well, with one alert when the hold begins, until that deploy by hand.
 4. Waits, until a later run, while anything is in progress in Airflow: a running or queued
-   run of a DAG that is not paused, or a running or queued task of any DAG. A task of a run
-   in progress starts on whatever code is on the server at that moment.
+   run of a DAG that is not paused, or a running or queued task of any DAG that still exists.
+   A task of a run in progress starts on whatever code is on the server at that moment.
 5. Copies the new `amicontrol/dags` and `amiadapters` into the scheduler container and loads
    the DAG folder there, beside the running one, the way the scheduler does.
 6. Looks again that nothing is in progress and that nobody else changed the server's
@@ -27,17 +28,23 @@ A systemd timer runs the script every five minutes. Each run:
 
 ## What it refuses, and what it tries again
 
-A version is refused, or taken back, only when its DAG folder fails to load at a moment when
-the version before it loads. `main.py` reads the configuration from Snowflake and AWS each
-time it is loaded, so an outage there breaks every version, and no version is blamed for it.
+A version is refused, or taken back, only when its DAG folder fails to load twice, with a
+good load of the version before it in between. `main.py` reads the configuration from
+Snowflake and AWS each time it is loaded, so an outage there breaks every version, and no
+version is blamed for it.
 
 - A refused version is refused once: the script records it, sends one alert, and waits for
-  `main` to move again. To have it tried again without a new merge, delete `state/refused`.
+  `main` to move again. To have a version whose DAG folder did not load tried again without
+  a new merge, delete `state/refused`.
 - Anything else is tried again on the next run: a check that could not run, a load that timed
   out, a moment when the live version does not load either, a failed `git fetch`. If one of
   these lasts more than two hours (`STUCK_ALERT_HOURS`), the script sends one alert.
 - A version that has waited more than 16 hours for a quiet server (`WAIT_ALERT_HOURS`) gets
   one alert, with the names of the DAGs in progress.
+- A deploy that could not be confirmed keeps `state/pending`, and every run tries to confirm
+  it before anything else, so newer versions wait behind it. If its alert arrives, run
+  `./auto-deploy.sh --check origin/main` for the reason. Deleting `state/pending` accepts the
+  deploy as it is.
 
 Alerts go to the SNS topic in `ALERT_TOPIC_ARN`, if it is set. One that cannot be sent is
 kept and sent by a later run. Everything the script does is written to `auto-deploy.log`

@@ -82,7 +82,7 @@ alert() {
 }
 
 stalled() {
-    # $1 kind (fetch, wait, check, reset or verify), $2 the version it is stuck on, or "-",
+    # $1 kind (fetch, count, wait, check, reset or verify), $2 the version it is stuck on, or "-",
     # $3 hours before one alert, $4 what is stuck. Logs it the first time, and alerts once if
     # it lasts. Waiting and checking are recorded against the live version, so that a new
     # merge does not start the clock again.
@@ -116,11 +116,12 @@ refuse() {
     log "REFUSED ${1:0:12}: $3"
     if [[ "$MODE" == "deploy" ]]; then
         echo "$1" >"$STATE_DIR/refused"
+        progress count
         progress wait
         progress check
         progress verify
         alert "ami-connect: a new version was not deployed" \
-            "The Airflow server did not deploy ami-connect version ${1:0:12} and stays on ${2:0:12}. It will not try this version again, and waits for the main branch to move. Reason: $3"
+            "The Airflow server did not deploy ami-connect version ${1:0:12} and stays on ${2:0:12}. It will not try this version again. Reason: $3"
     fi
     exit 1
 }
@@ -218,13 +219,26 @@ verify() {
     fi
     new_report="$LOAD_REPORT"
     if [[ $rc -eq 1 ]]; then
-        # Blame the new version only if the one before it loads right now
+        # Blame the new version only if the one before it loads right now, and the new one
+        # then fails a second time
         if stage "$old"; then
             load "$STAGE_PATH" || old_rc=$?
         else
             old_rc=2
         fi
-        if [[ $old_rc -eq 0 && "$(git -C "$REPO_DIR" rev-parse HEAD)" == "$new" ]]; then
+        if [[ $old_rc -eq 0 ]]; then
+            rc=0
+            load "$LIVE_ROOT" || rc=$?
+            if [[ $rc -eq 0 ]]; then
+                echo "$new $(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$STATE_DIR/deployed"
+                rm -f "$STATE_DIR/pending"
+                progress verify
+                log "confirmed ${new:0:12} on a second load: $(echo "$LOAD_REPORT" | tail -n 1)"
+                return 0
+            fi
+            new_report="$LOAD_REPORT"
+        fi
+        if [[ $old_rc -eq 0 && $rc -eq 1 && "$(git -C "$REPO_DIR" rev-parse HEAD)" == "$new" ]]; then
             if git -C "$REPO_DIR" reset --quiet --hard "$old"; then
                 log "ROLLED BACK to ${old:0:12}"
                 rm -f "$STATE_DIR/pending"
@@ -283,6 +297,7 @@ SHORT="${NEW:0:12}"
 
 if [[ "$MODE" == "deploy" ]]; then
     if [[ "$LIVE" == "$NEW" ]]; then
+        progress count
         progress wait
         progress check
         exit 0
@@ -291,24 +306,38 @@ if [[ "$MODE" == "deploy" ]]; then
     [[ "$(cat "$STATE_DIR/refused" 2>/dev/null || true)" == "$NEW" ]] && exit 0
 fi
 
-# Changes to the image or to how the containers are started need a deploy with restart.
+# Changes to the image or to how the containers are started need a deploy with restart. The
+# files in sql/ are run against Snowflake by a person, and code that needs them must not arrive
+# first. Either one holds this version and every later one, until someone deploys by hand.
+HOLD=""
 if ! git -C "$REPO_DIR" diff --quiet "$LIVE" "$NEW" -- requirements.txt amideploy/deploy; then
-    refuse "$NEW" "$LIVE" "requirements.txt or amideploy/deploy changed, which needs a deploy with restart (bash ./deploy.sh <environment> restart)."
+    HOLD="requirements.txt or amideploy/deploy changed, which needs a deploy with restart (bash ./deploy.sh <environment> restart). "
 fi
-# The files in sql/ are run against Snowflake by a person, and code that needs them must not
-# arrive first.
 if ! git -C "$REPO_DIR" diff --quiet "$LIVE" "$NEW" -- sql; then
-    refuse "$NEW" "$LIVE" "sql/ changed. Someone has to run the new SQL against Snowflake first, and then deploy by hand (bash ./deploy.sh <environment>)."
+    HOLD+="sql/ changed. Someone has to run the new SQL against Snowflake first, and then deploy by hand (bash ./deploy.sh <environment>). "
+fi
+if [[ -n "$HOLD" ]]; then
+    if [[ "$MODE" == "deploy" ]]; then
+        if [[ "$(cat "$STATE_DIR/held" 2>/dev/null || true)" == "$LIVE" ]]; then
+            # The alert for this hold was sent when it began: later versions add none
+            echo "$NEW" >"$STATE_DIR/refused"
+            log "HELD $SHORT: ${HOLD}The server stays on ${LIVE:0:12} until that deploy by hand."
+            exit 0
+        fi
+        echo "$LIVE" >"$STATE_DIR/held"
+    fi
+    refuse "$NEW" "$LIVE" "${HOLD}Every later version is held as well until that deploy by hand."
 fi
 
 quiet_or_wait() {
     # Ends the run, to try again later, unless nothing is in progress in Airflow. A task of
     # a run in progress starts on whatever code is there.
     if ! count_in_progress; then
-        stalled check "$LIVE" "$STUCK_ALERT_HOURS" \
+        stalled count "$LIVE" "$STUCK_ALERT_HOURS" \
             "Airflow did not say what is in progress, so version $SHORT is not deployed yet"
         exit 0
     fi
+    progress count
     if [[ "$IN_PROGRESS" != "0" ]]; then
         stalled wait "$LIVE" "$WAIT_ALERT_HOURS" \
             "version $SHORT is waiting to be deployed: $IN_PROGRESS run(s) or task(s) in progress in Airflow ($IN_PROGRESS_NAMES)"
@@ -328,15 +357,21 @@ else
     LOAD_REPORT="could not copy the version into the container"
 fi
 if [[ $RC -eq 1 ]]; then
-    # Blame the new version only if the live one loads right now
+    # Blame the new version only if the live one loads right now, and the new one then fails
+    # a second time: one failed read of the configuration can fail a single load.
     NEW_REPORT="$LOAD_REPORT"
     LIVE_RC=0
     load "$LIVE_ROOT" || LIVE_RC=$?
     if [[ $LIVE_RC -eq 0 ]]; then
-        refuse "$NEW" "$LIVE" "its DAG folder does not load on the server, while the live version's does: $(echo "$NEW_REPORT" | tail -n 25)"
+        RC=0
+        load "$STAGE_PATH" || RC=$?
+        if [[ $RC -eq 1 ]]; then
+            refuse "$NEW" "$LIVE" "its DAG folder does not load on the server, while the live version's does: $(echo "$LOAD_REPORT" | tail -n 25)"
+        fi
+    else
+        RC=2
+        LOAD_REPORT="the live version does not load either, so the new one is not blamed. $(echo "$NEW_REPORT" | tail -n 5)"
     fi
-    RC=2
-    LOAD_REPORT="the live version does not load either, so the new one is not blamed. $(echo "$NEW_REPORT" | tail -n 5)"
 fi
 if [[ $RC -ne 0 ]]; then
     stalled check "$LIVE" "$STUCK_ALERT_HOURS" \
