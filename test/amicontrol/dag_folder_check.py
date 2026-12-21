@@ -1,38 +1,46 @@
 """
-Loads the DAG folder from a copy laid out like the Airflow server (only amicontrol/dags and
-amiadapters) and prints one line of JSON: the import errors and the DAG ids.
+Loads one file of the DAG folder from a copy laid out like the Airflow server (only
+amicontrol/dags and amiadapters) and prints one line of JSON: the import errors and the DAG
+ids.
 
-Run by test_dag_folder_loads.py in its own process, with the copy first on the path. The
-configuration is a real AMIAdapterConfiguration built from YAML files, so main.py runs the
-same adapter and configuration code it runs on the server; only the Snowflake connection is
-replaced. No Snowflake, no AWS.
+Run by test_dag_folder_loads.py once per file, each time in its own process, as Airflow
+parses each file in its own process: nothing from this repo is imported before the file is.
+The one exception is main.py, which needs a configuration. It gets a real
+AMIAdapterConfiguration built from YAML files, so it runs the same adapter and configuration
+code it runs on the server; only the Snowflake connection is replaced. No Snowflake, no AWS.
 
-Usage: dag_folder_check.py <copy root> <config yaml> <secrets yaml>
+Usage: dag_folder_check.py <copy root> <file in amicontrol/dags> [<config yaml> <secrets yaml>]
 """
 
+from contextlib import ExitStack
 import json
 import sys
 from unittest.mock import MagicMock, patch
 
-root, config_yaml, secrets_yaml = sys.argv[1:4]
+root, dag_file = sys.argv[1:3]
 sys.path[:0] = [root, f"{root}/amicontrol"]
 
 from airflow.models.dagbag import DagBag
 from airflow.serialization.serialized_objects import SerializedDAG
 
-# main.py imports amiadapters.config before any other amiadapters module; keep that order
-# here, so an import cycle that only breaks in that order breaks this too
-from amiadapters.config import AMIAdapterConfiguration
-from amiadapters.configuration.models import ConfiguredStorageSink
+with ExitStack() as patches:
+    if len(sys.argv) > 3:
+        config_yaml, secrets_yaml = sys.argv[3:5]
+        # main.py's own first import from this repo, so the order of imports stays the same
+        from amiadapters.config import AMIAdapterConfiguration
+        from amiadapters.configuration.models import ConfiguredStorageSink
 
-configuration = AMIAdapterConfiguration.from_yaml(config_yaml, secrets_yaml)
-
-with (
-    patch.object(AMIAdapterConfiguration, "from_database", return_value=configuration),
-    patch.object(ConfiguredStorageSink, "connection", return_value=MagicMock()),
-):
+        configuration = AMIAdapterConfiguration.from_yaml(config_yaml, secrets_yaml)
+        patches.enter_context(
+            patch.object(
+                AMIAdapterConfiguration, "from_database", return_value=configuration
+            )
+        )
+        patches.enter_context(
+            patch.object(ConfiguredStorageSink, "connection", return_value=MagicMock())
+        )
     bag = DagBag(
-        dag_folder=f"{root}/amicontrol/dags",
+        dag_folder=f"{root}/amicontrol/dags/{dag_file}",
         include_examples=False,
         read_dags_from_db=False,
     )
