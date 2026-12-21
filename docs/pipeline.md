@@ -99,3 +99,5 @@ All ETL logic lives in the **`amiadapters`** package:
 - **New Output Controllers** – implement `BaseTaskOutputController`.  
 
 This makes AMI Connect flexible for new data sources, destinations, or workflows.
+
+<!-- Trial of the merge gate: this pull request is closed without merging. -->
