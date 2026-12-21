@@ -15,7 +15,8 @@ A systemd timer runs the script every five minutes. Each run:
    deploy with restart: `bash ./deploy.sh <environment> restart`. It also refuses a version
    that changes `sql/`: someone has to run the new SQL against Snowflake first, and then
    deploy by hand with `bash ./deploy.sh <environment>`. Either one holds every later version
-   as well, with one alert when the hold begins, until that deploy by hand.
+   as well, until that deploy by hand, with one alert when the hold begins and another only
+   if a later version changes what has to be done by hand.
 4. Waits, until a later run, while anything is in progress in Airflow: a running or queued
    run of a DAG that is not paused, or a running or queued task of any DAG that still exists.
    A task of a run in progress starts on whatever code is on the server at that moment.

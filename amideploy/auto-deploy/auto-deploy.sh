@@ -310,21 +310,26 @@ fi
 # files in sql/ are run against Snowflake by a person, and code that needs them must not arrive
 # first. Either one holds this version and every later one, until someone deploys by hand.
 HOLD=""
+HOLD_FOR=""
 if ! git -C "$REPO_DIR" diff --quiet "$LIVE" "$NEW" -- requirements.txt amideploy/deploy; then
     HOLD="requirements.txt or amideploy/deploy changed, which needs a deploy with restart (bash ./deploy.sh <environment> restart). "
+    HOLD_FOR="restart"
 fi
 if ! git -C "$REPO_DIR" diff --quiet "$LIVE" "$NEW" -- sql; then
     HOLD+="sql/ changed. Someone has to run the new SQL against Snowflake first, and then deploy by hand (bash ./deploy.sh <environment>). "
+    HOLD_FOR+="sql"
 fi
 if [[ -n "$HOLD" ]]; then
     if [[ "$MODE" == "deploy" ]]; then
-        if [[ "$(cat "$STATE_DIR/held" 2>/dev/null || true)" == "$LIVE" ]]; then
-            # The alert for this hold was sent when it began: later versions add none
+        if [[ "$(cat "$STATE_DIR/held" 2>/dev/null || true)" == "$LIVE $HOLD_FOR" ]]; then
+            # The alert for this hold was sent when it began: later versions add none, unless
+            # they change what has to be done by hand (a restart on top of SQL, or SQL on top
+            # of a restart)
             echo "$NEW" >"$STATE_DIR/refused"
             log "HELD $SHORT: ${HOLD}The server stays on ${LIVE:0:12} until that deploy by hand."
             exit 0
         fi
-        echo "$LIVE" >"$STATE_DIR/held"
+        echo "$LIVE $HOLD_FOR" >"$STATE_DIR/held"
     fi
     refuse "$NEW" "$LIVE" "${HOLD}Every later version is held as well until that deploy by hand."
 fi
