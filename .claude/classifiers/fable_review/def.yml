@@ -8,7 +8,7 @@ model: claude-fable-5-2
 tools: [code, findings]
 # A run that reaches either limit stops with no answer, and the pull request then needs a CaDC
 # approver.
-budget: { time: 300, cost: 1 }
+budget: { time: 300, cost: 2 }
 prompt: |
   You are reviewing a pull request to ami-connect before it merges. A merge into main reaches
   the production Airflow server without anyone else reading it, so your answer decides
