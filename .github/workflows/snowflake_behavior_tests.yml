@@ -3,15 +3,16 @@ name: snowflake_behavior_tests
 # Runs the leak and irrigation behavior test (test/integration/snowflake_postprocessor_behavior_test.py)
 # against Snowflake, in the test database CADC_AMI_CI, as the test user AMI_CONNECT_CI_SVC. That user's role
 # owns CADC_AMI_CI and can use the production detection function; it cannot read agency data.
+#
+# The job reports on every pull request, so that it can be a required check: when a pull request
+# changes none of the files below, it says so and passes without running the test.
 on:
   pull_request:
-    paths:
-      - "amiadapters/storage/snowflake.py"
-      - "sql/**"
-      - "requirements.txt"
-      - "test/integration/snowflake_postprocessor_behavior_test.py"
-      - ".github/workflows/snowflake_behavior_tests.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: snowflake-behavior-${{ github.head_ref || github.ref }}
@@ -19,20 +20,47 @@ concurrency:
 
 jobs:
   behavior:
-    # GitHub does not pass secrets to pull requests from forks
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Decide whether the test has to run
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')
+          covered='^(amiadapters/storage/snowflake\.py|sql/.*|requirements\.txt|test/integration/snowflake_postprocessor_behavior_test\.py|\.github/workflows/snowflake_behavior_tests\.yml)$'
+          if ! echo "$files" | grep -q -E "$covered"; then
+            echo "This pull request changes no file the behavior test covers: nothing to run."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]; then
+            # GitHub does not pass secrets to pull requests from forks
+            echo "::error::This pull request changes files the Snowflake behavior test covers, and the test cannot run on a pull request from a fork. Someone with write access has to open it from a branch of this repository."
+            exit 1
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
       - name: Checkout Code
+        if: steps.decide.outputs.run == 'true'
         uses: actions/checkout@v3
       - name: Setup Python
+        if: steps.decide.outputs.run == 'true'
         uses: actions/setup-python@v4
         with:
           python-version: '3.12'
       - name: Install Dependencies
+        if: steps.decide.outputs.run == 'true'
         run: pip install -r requirements.txt
       - name: Behavior test
+        if: steps.decide.outputs.run == 'true'
         env:
           AMI_CONNECT__SNOWFLAKE_CI_ACCOUNT: ${{ secrets.SNOWFLAKE_CI_ACCOUNT }}
           AMI_CONNECT__SNOWFLAKE_CI_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_CI_PRIVATE_KEY }}

@@ -38,12 +38,15 @@ Contributions go through a pull request to the `main` branch. Please squash comm
 
 A pull request can merge when its `lint`, `test` and `Claude Approvals` checks pass. `Claude Approvals` follows the policy in [.claude/approvals.yml](./.claude/approvals.yml):
 
-- An automated review, defined in [.claude/classifiers/fable_review](./.claude/classifiers/fable_review/def.yml), reads a pull request when it is opened ready for review or marked ready, and again after each later push that changes its diff while it is ready. A draft is not reviewed, so keep a pull request as a draft until you want the review. When the review passes, Claude approves the pull request and its author can merge it.
-- When the review reports a problem, or ends without an answer, the pull request waits for a CaDC approver. Pushing a fix runs the review again. Resolving a review thread does not close a finding.
+- An automated review, defined in [.claude/classifiers/fable_review](./.claude/classifiers/fable_review/def.yml), reads a pull request when it is opened ready for review or marked ready, and again after each later push that changes its diff while it is ready. A draft is not reviewed, and each review is billed to CaDC, so keep a pull request as a draft until you want the review. When the review passes, Claude approves the pull request and its author can merge it.
+- The review fails a pull request only for a problem it can show, with a concrete case, in what CaDC answers for: the pipeline running for every org, the stored meters and readings, the server and its credentials. What it finds in the code that builds leak events, irrigation events and meter scores, which WaterUX answers for, it posts as comments for the author, and the pull request can merge with them.
+- When the review fails, or ends without an answer, the pull request waits for a CaDC approver. Pushing a fix runs the review again. Resolving a review thread does not close a finding.
 - A change to the policy, the review instructions, the workflows, the deploy setup, a shell script, the dependency list or one of the test files the policy names always waits for a CaDC approver.
 - On a pull request from a fork, the review runs only after someone with write access has read the latest commit and posted a comment holding only `@claude approvals rerun` and that commit's full SHA, and again after each push. The pull request also needs an approval from someone with write access other than its author.
 
 The CaDC approvers are the two accounts named in the policy; a pull request that one of them wrote does not wait for the other. The check's summary on the pull request says what it is waiting for.
+
+After a merge, a comment on the pull request says when CaDC's Airflow server will deploy it (workflow `merge_notice`).
 
 This is a Python 3.12 project. To set up your local python environment, create a virtual environment with:
 
@@ -70,7 +73,7 @@ Run unit tests from the project's root directory with
 python -m unittest
 ```
 
-The leak and irrigation behavior test runs in GitHub's checks on pull requests that change `amiadapters/storage/snowflake.py`, `sql/` or `requirements.txt` (workflow `snowflake_behavior_tests`). It loads made-up meters into a scratch schema of the test database `CADC_AMI_CI` as the test user `AMI_CONNECT_CI_SVC`. To run it locally with that user's key:
+The leak and irrigation behavior test runs in GitHub's checks on pull requests that change `amiadapters/storage/snowflake.py`, `sql/` or `requirements.txt` (workflow `snowflake_behavior_tests`); on any other pull request its check passes without running the test. It loads made-up meters into a scratch schema of the test database `CADC_AMI_CI` as the test user `AMI_CONNECT_CI_SVC`. To run it locally with that user's key:
 ```
 AMI_CONNECT__SNOWFLAKE_CI_ACCOUNT=<account> AMI_CONNECT__SNOWFLAKE_CI_PRIVATE_KEY="$(cat <key.p8>)" python -m test.integration.snowflake_postprocessor_behavior_test
 ```
