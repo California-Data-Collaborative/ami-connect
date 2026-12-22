@@ -22,11 +22,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')
+          # A renamed file counts under its old name too
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')
           held='^(sql/.*|requirements\.txt|amideploy/deploy/.*)$'
-          if echo "$files" | grep -q -E "$held"; then
+          if grep -q -E "$held" <<<"$files"; then
             body='Merged, but not live yet. This change touches `sql/`, `requirements.txt` or `amideploy/deploy`, so the CaDC Airflow server does not deploy it by itself. It goes live when CaDC deploys it by hand; the server emails CaDC about it. Later merges wait behind it.'
           else
-            body='Merged. Goes live within about 5 minutes, or once the morning loads finish, usually by about 12:15 PM ET.'
+            body='Merged. Goes live within about 5 minutes, or once the morning loads finish, usually by about 12:15 PM ET, unless an earlier merge is still waiting for a deploy by hand.'
           fi
           gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" --silent

@@ -15,7 +15,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: snowflake-behavior-${{ github.head_ref || github.ref }}
+  group: snowflake-behavior-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -35,9 +35,10 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')
+          # A renamed file counts under its old name too
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')
           covered='^(amiadapters/storage/snowflake\.py|sql/.*|requirements\.txt|test/integration/snowflake_postprocessor_behavior_test\.py|\.github/workflows/snowflake_behavior_tests\.yml)$'
-          if ! echo "$files" | grep -q -E "$covered"; then
+          if ! grep -q -E "$covered" <<<"$files"; then
             echo "This pull request changes no file the behavior test covers: nothing to run."
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0

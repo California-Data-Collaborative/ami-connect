@@ -36,11 +36,11 @@ Here are the adapters in this project:
 
 Contributions go through a pull request to the `main` branch. Please squash commits when you merge your PR.
 
-A pull request can merge when its `lint`, `test` and `Claude Approvals` checks pass. `Claude Approvals` follows the policy in [.claude/approvals.yml](./.claude/approvals.yml):
+A pull request can merge when its `lint`, `test`, `behavior` and `Claude Approvals` checks pass. `Claude Approvals` follows the policy in [.claude/approvals.yml](./.claude/approvals.yml):
 
 - An automated review, defined in [.claude/classifiers/fable_review](./.claude/classifiers/fable_review/def.yml), reads a pull request when it is opened ready for review or marked ready, and again after each later push that changes its diff while it is ready. A draft is not reviewed, and each review is billed to CaDC, so keep a pull request as a draft until you want the review. When the review passes, Claude approves the pull request and its author can merge it.
-- The review fails a pull request only for a problem it can show, with a concrete case, in what CaDC answers for: the pipeline running for every org, the stored meters and readings, the server and its credentials. What it finds in the code that builds leak events, irrigation events and meter scores, which WaterUX answers for, it posts as comments for the author, and the pull request can merge with them.
-- When the review fails, or ends without an answer, the pull request waits for a CaDC approver. Pushing a fix runs the review again. Resolving a review thread does not close a finding.
+- The review fails a pull request for a problem in what CaDC answers for: the pipeline running for every org, the stored meters and readings, the server and its credentials. It also fails for a few changes that a person has to decide, such as a new use of AWS or secrets, a new subprocess, or a removed or weakened test. Whether leak events, irrigation events and meter scores come out right is for WaterUX, who answers for them: what the review finds there it posts as comments for the author, and the pull request can merge with them.
+- When the review fails, fix what it found and push: the review runs again on the new commit. Resolving a review thread does not close a finding. When a review ends without an answer, push again or comment `@claude approvals rerun`.
 - A change to the policy, the review instructions, the workflows, the deploy setup, a shell script, the dependency list or one of the test files the policy names always waits for a CaDC approver.
 - On a pull request from a fork, the review runs only after someone with write access has read the latest commit and posted a comment holding only `@claude approvals rerun` and that commit's full SHA, and again after each push. The pull request also needs an approval from someone with write access other than its author.
 
@@ -73,7 +73,7 @@ Run unit tests from the project's root directory with
 python -m unittest
 ```
 
-The leak and irrigation behavior test runs in GitHub's checks on pull requests that change `amiadapters/storage/snowflake.py`, `sql/` or `requirements.txt` (workflow `snowflake_behavior_tests`); on any other pull request its check passes without running the test. It loads made-up meters into a scratch schema of the test database `CADC_AMI_CI` as the test user `AMI_CONNECT_CI_SVC`. To run it locally with that user's key:
+The leak and irrigation behavior test runs in GitHub's checks, as the `behavior` check, on pull requests that change `amiadapters/storage/snowflake.py`, `sql/`, `requirements.txt`, the test itself or its workflow (`snowflake_behavior_tests`); on any other pull request the check passes without running the test. It cannot run on a pull request from a fork, so a change to those files has to come from a branch of this repository. It loads made-up meters into a scratch schema of the test database `CADC_AMI_CI` as the test user `AMI_CONNECT_CI_SVC`. To run it locally with that user's key:
 ```
 AMI_CONNECT__SNOWFLAKE_CI_ACCOUNT=<account> AMI_CONNECT__SNOWFLAKE_CI_PRIVATE_KEY="$(cat <key.p8>)" python -m test.integration.snowflake_postprocessor_behavior_test
 ```

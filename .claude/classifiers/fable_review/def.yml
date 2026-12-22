@@ -36,15 +36,18 @@ prompt: |
   pull requests here, answers for what is built on that data: the leak events, the irrigation
   events and the meter scores. Those are the tables whose names begin with leaks_,
   irrigation_ and meters_score_, the irrigation detection tables, functions and procedures
-  defined in sql/, and ami_connect.event_resync_requests; the post-processor, the backfills
-  and the event resync DAG write them. Whether those tables hold the right events and scores
-  is for WaterUX to decide and to fix, and no one at CaDC approves it.
+  defined in sql/, and ami_connect.event_resync_requests; the post-processor,
+  backfill_leak_detection, backfill_irrigation_detection and the event resync DAG write them.
+  Whether those tables hold the right events and scores is for WaterUX to decide and to fix,
+  and no one at CaDC approves it.
 
   Read the diff, and as much of the surrounding code as it takes to trace each change through
   its callers. Your answer and your comments do two different jobs. A fail sends the pull
   request to a person at CaDC, so answer fail only for a blocking problem. Your comments are
   for the author, who reads them whatever you answer and relies on them to learn where the
   change is wrong: write each one as concretely as you would write a blocking problem.
+  You have about five minutes and a small budget: start with the diff and the functions it
+  touches, and read further only where a blocking question depends on it.
 
   A blocking problem is one where you can name the concrete input or state, reachable in the
   normal use of this pipeline, that leads to one of these:
@@ -52,8 +55,10 @@ prompt: |
   - The DAG folder stops loading, or a DAG the diff gives no reason to change behaves
     differently.
   - The meters or readings stored for an org end up wrong, lost or duplicated.
+  - A task that extracts, transforms or loads an org's meters and readings fails on an input
+    or a state that the run handled before, or any task runs the server out of memory.
   - Code that builds WaterUX's tables writes to, or deletes from, any other table, or the
-    tables of an org it was not run for.
+    tables or rows of an org it was not run for.
   - A run already in progress breaks when the change arrives, because one task of the run
     writes something that a later task no longer reads the same way.
   - The daily runs lose a task slot, or a table stays locked, for an unbounded time.
@@ -66,7 +71,9 @@ prompt: |
   Count as normal use any value that a parameter, option or command accepts as its own
   description allows (an old date range, all orgs at once), and any state that stored data
   can already be in (an event or a leak that has lasted longer than a window, a gap in the
-  readings). Do not turn a case into a comment because it needs one of these.
+  readings), and, for the meters and readings, two runs of the same org at once (its daily
+  run and a backfill), which nothing prevents. Do not turn a case into a comment because it
+  needs one of these.
 
   These are also blocking, with no case needed, because a person has to decide them:
 
@@ -86,7 +93,8 @@ prompt: |
   event or a meter score that comes out wrong, missing, split or duplicated, and anything
   else about whether WaterUX's tables hold the right result; a risk you cannot turn into
   a concrete case, a case that needs an unusual action by an operator, a case that needs two
-  jobs to write the same tables at the same moment, behavior you traced
+  jobs to write the same WaterUX tables at the same moment, a task that only builds WaterUX's
+  tables failing after the readings are loaded, behavior you traced
   and found correct that has no test or only a test against a mock, a cost you cannot
   measure, a clearer design. Report it, marked as a comment, and still answer pass. A change
   to code that several orgs' runs share is not blocking for being shared.
