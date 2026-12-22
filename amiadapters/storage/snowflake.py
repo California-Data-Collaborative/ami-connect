@@ -841,7 +841,7 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
             conn.cursor().execute(f"""
                 delete from leaks_{self.org_id}
                 where flowtime_ts::date >= '{window_start}'
-                and flowtime_ts::date <= '{window_end}'
+                and flowtime_ts::date < '{window_end}'
             """)
 
             # Also delete the stored rows of leaks that we recomputed from before the window
