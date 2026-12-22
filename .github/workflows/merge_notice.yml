@@ -1,0 +1,33 @@
+name: merge_notice
+
+# When a pull request merges into main, says on the pull request when CaDC's Airflow server will
+# pick the change up. That server deploys main by itself (see amideploy/auto-deploy). This
+# workflow deploys nothing and does not know what the server did: it states the rule.
+# Written in 2026; review before use.
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  notice:
+    if: github.event.pull_request.merged == true && github.repository == 'California-Data-Collaborative/ami-connect'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comment on the merged pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # A renamed file counts under its old name too
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')
+          held='^(sql/.*|requirements\.txt|amideploy/deploy/.*)$'
+          if grep -q -E "$held" <<<"$files"; then
+            body='Merged, but not live yet. This change touches `sql/`, `requirements.txt` or `amideploy/deploy`, so the CaDC Airflow server does not deploy it by itself. It goes live when CaDC deploys it by hand; the server emails CaDC about it. Later merges wait behind it.'
+          else
+            body='Merged. Goes live within about 5 minutes, or once the morning loads finish, usually by about 12:15 PM ET, unless an earlier merge is still waiting for a deploy by hand.'
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" --silent
