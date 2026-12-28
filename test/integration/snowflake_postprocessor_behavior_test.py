@@ -8,6 +8,10 @@ irrigation steps on them, and checks:
   meter is judged against a profile of its last two years (so a daily run, a recompute and a single
   pass of the detector DETECT_IRRIGATION_V4 over those two years give the same rows), and each hour
   keeps its real moment (UTC-stored and Pacific-stored meters, the daylight-saving fall-back hour);
+- the sink's detection: classify_irrigation_hours and replace_irrigation_hours, run after each procedure
+  call at the same moment on their own copies of the detection and profile tables, leave the same rows;
+  and the sink's row rule gives what the function IRRIGATION_AMOUNT gives over a grid of values around
+  each of its limits (irrigation_amount_grid);
 - events: those that cross the seam between two post-processor windows stay whole, and leaks are
   not stacked.
 
@@ -29,6 +33,7 @@ AMI_CONNECT__SNOWFLAKE_CI_KEEP=1 (keeps the scratch schema after the run, to ins
 import datetime
 import getpass
 import logging
+import operator
 import os
 import re
 import unittest
@@ -38,7 +43,7 @@ import pytz
 from amiadapters.configuration.base import create_snowflake_connection
 from amiadapters.configuration.models import ConfiguredStorageSink, SnowflakeSecrets
 from amiadapters.metrics.base import NOOP_METRICS
-from amiadapters.storage.snowflake import SnowflakeStorageSink
+from amiadapters.storage.snowflake import IRRIGATION_AMOUNT_SQL, SnowflakeStorageSink
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ENV = "AMI_CONNECT__SNOWFLAKE_CI_"
@@ -87,6 +92,32 @@ DAY_AFTER_RUN_AT = "2026-11-25 06:00:00 -08:00"
 NEXT_MONTH_RUN_AT = "2026-12-01 06:00:00 -08:00"
 
 
+# The sink's own copies of the tables the procedures write
+SINK_DETECTION = "sink_irrigation_detection"
+SINK_PROFILE = "sink_irrigation_meter_profile"
+# The tables' columns, without COMPUTED_AT. Instants are compared with the offset they are stored with.
+_WITH_OFFSET = "TO_CHAR({}, 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')"
+COMPARED_TABLES = {
+    "detection": (
+        "GLOBAL_IRRIGATION_DETECTION",
+        SINK_DETECTION,
+        f"""SOURCE, DEVICE_ID, TIMESTAMP, {_WITH_OFFSET.format("FLOWTIME")}, TOTAL_READING,
+            NON_IRRIGATION_READING, IRRIGATION_READING, PROFILE_DATE""",
+    ),
+    "profile": (
+        "IRRIGATION_METER_PROFILE",
+        SINK_PROFILE,
+        f"""SOURCE, DEVICE_ID, PROFILE_DATE, {_WITH_OFFSET.format("HISTORY_START")},
+            {_WITH_OFFSET.format("HISTORY_END")}, N_READINGS, N_NONZERO, BASELINE, N_WINTER, WINTER_MEDIAN,
+            N_SUMMER, SUMMER_MEDIAN, PASSES_GATE""",
+    ),
+}
+
+
+def _instant(run_at):
+    return datetime.datetime.strptime(run_at, "%Y-%m-%d %H:%M:%S %z")
+
+
 def _in(instant, start, end):
     return start <= instant <= end
 
@@ -128,6 +159,17 @@ def _waters_at_six(instant):
     return WATERING if instant.hour == 6 else STEADY
 
 
+# Readings with more decimals than a detection row keeps, so its rounding shows. The baseline is the steady
+# one, the hour at 8:00 UTC is irrigation and the one at 9:00 is no spike.
+FRACTION_STEADY = 1.2345678
+FRACTION_WATERING = 20.7654321
+FRACTION_OTHER = 3.3333333
+
+
+def _fractions(instant):
+    return {8: FRACTION_WATERING, 9: FRACTION_OTHER}.get(instant.hour, FRACTION_STEADY)
+
+
 NEGATIVE_HOUR = datetime.datetime(2026, 10, 20, 3, tzinfo=UTC)
 
 # device id -> (stored offset, value for each UTC hour)
@@ -143,6 +185,7 @@ METERS = {
         lambda instant: 0.5 if _in(instant, *LEAK_TWO_WINDOWS) else 0.0,
     ),
     "missing-flowtime": (PACIFIC, _irrigates(PACIFIC_SEAM)),
+    "fractional": (PACIFIC, _fractions),
     "quiet": (UTC, lambda instant: 0.0),
     # A small jump every day. Whether it is irrigation depends on the meter's summer against its winter,
     # which come from the SEASONS readings below. gate-fails also has one negative reading.
@@ -199,6 +242,69 @@ RETIRED = [WATERING if hour == 6 else STEADY for hour in range(24)]
 # about 2% of that window's detection rows for the org, above the post-processor's 1% guard.
 MISSING_FROM = "2026-10-20 00:00"
 MISSING_TO = "2026-10-26 06:00"
+
+
+# The values the row rule of the sink and the function IRRIGATION_AMOUNT are compared on. 2.375 is a
+# fraction a float holds exactly, so that a reading can equal a limit. Above a baseline of 3, "3 times the
+# baseline" is the stricter of the two spike conditions, which the baseline of 5 is for.
+GRID_BASELINES = (0.0, 0.05, 1.0, 2.375, 5.0)
+GRID_OVERRIDES = (9.0, 0.0, None)
+GRID_GATES = (True, False, None)
+
+
+def irrigation_amount_grid():
+    """(reading, baseline, passes_gate, override) around each limit of the row rule."""
+    rows = []
+    for baseline in GRID_BASELINES:
+        for override in GRID_OVERRIDES:
+            limits = (
+                3 * max(baseline, 0.1),
+                baseline + baseline + 3,
+                baseline + (override or 16.0),
+                baseline + 100,
+            )
+            readings = [-5.0, -0.5, 0.0, 0.123456789, baseline + 150.25]
+            for limit in limits:
+                readings += [limit - 0.001, limit, limit + 0.001]
+            rows += [
+                (reading, baseline, gate, override)
+                for reading in readings
+                for gate in GRID_GATES
+            ]
+    return rows
+
+
+def modelled_irrigation_amount(
+    reading,
+    baseline,
+    passes_gate,
+    override,
+    times=3,
+    plus=3,
+    cap=100,
+    floor=0.0,
+    reaches_times=operator.ge,
+    reaches_plus=operator.ge,
+    reaches_override=operator.ge,
+):
+    """
+    The row rule in Python. The arguments after override are its parts, so that a test can change one and
+    see that the grid notices.
+    """
+    if floor is not None:
+        reading = max(reading, floor)
+    jump = reading - baseline
+    irrigating = (
+        reaches_times(reading, times * max(baseline, 0.1))
+        and reaches_plus(jump, max(baseline + plus, plus))
+        and (reaches_override(jump, override or 16.0) or bool(passes_gate))
+    )
+    return float(min(jump, cap)) if irrigating else 0.0
+
+
+def _float_sql(value):
+    """The float as SQL text that reads back as the same float."""
+    return "NULL" if value is None else f"'{value!r}'"
 
 
 def _row(device_id, stored_tz, hour, value):
@@ -439,6 +545,61 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             detection_table="global_irrigation_detection",
             readings_table="readings",
         )
+        # A second sink for detection, writing its own copies of the two tables
+        detection_sink = SnowflakeStorageSink(
+            ORG,
+            UTC,
+            cls.sink.sink_config,
+            raw_loader=None,
+            metrics=NOOP_METRICS,
+            detection_table=SINK_DETECTION,
+            readings_table="readings",
+            profile_table=SINK_PROFILE,
+        )
+        cursor.execute(
+            f"CREATE TABLE {SINK_DETECTION} LIKE GLOBAL_IRRIGATION_DETECTION"
+        )
+        cursor.execute(f"CREATE TABLE {SINK_PROFILE} LIKE IRRIGATION_METER_PROFILE")
+        # step -> what differs between the procedures' tables and the sink's after it
+        cls.sink_differences = {}
+
+        def compare(step):
+            differences = {}
+            for name, (procedure_table, sink_table, columns) in COMPARED_TABLES.items():
+                theirs, ours = (
+                    f"SELECT {columns} FROM {table}"
+                    for table in (procedure_table, sink_table)
+                )
+                counts = tuple(
+                    cls._query(f"SELECT COUNT(*) FROM {table}")[0][0]
+                    for table in (procedure_table, sink_table)
+                )
+                rows = cls._query(f"""
+                    (SELECT 'procedure only', * FROM ({theirs} MINUS {ours}) LIMIT 5)
+                    UNION ALL
+                    (SELECT 'sink only', * FROM ({ours} MINUS {theirs}) LIMIT 5)
+                """)
+                if counts[0] != counts[1] or rows:
+                    differences[name] = (counts, rows)
+            cls.sink_differences[step] = differences
+
+        def classify_from_sink(step, run_at, procedure_result):
+            added = detection_sink.classify_irrigation_hours(
+                OVERRIDE, refresh_profiles=True, run_at=_instant(run_at)
+            )
+            compare(step)
+            if not procedure_result.endswith(f": {added} new rows inserted"):
+                cls.sink_differences[step]["result"] = (procedure_result, added)
+
+        def replace_from_sink(first_day, last_day, allow_removal):
+            return detection_sink.replace_irrigation_hours(
+                OVERRIDE,
+                first_day,
+                last_day,
+                allow_removal,
+                run_at=_instant(NEXT_MONTH_RUN_AT),
+            )
+
         on_time, late_first, late_second, too_late = _fixture_rows()
         cls.late_first_rows = len(late_first)
         cls.late_second_rows = len(late_second)
@@ -455,9 +616,12 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         # A run classifies the last 30 days and the fixture is 41 days long: a run on November 10 and one on
         # November 24, each made twice
         _insert_readings(cursor, on_time)
-        cls.call_results = [run_daily(), run_daily()]
-        set_run_at(SECOND_RUN_AT)
-        cls.call_results += [run_daily(), run_daily()]
+        cls.call_results = []
+        for step, run_at in (("first run", FIRST_RUN_AT), ("second", SECOND_RUN_AT)):
+            set_run_at(run_at)
+            for call in (1, 2):
+                cls.call_results.append(run_daily())
+                classify_from_sink(f"{step}, call {call}", run_at, cls.call_results[-1])
         cls.profiles_after_first_runs = tuple(
             cls._query(
                 "SELECT COUNT(*), COUNT(DISTINCT DEVICE_ID) FROM IRRIGATION_METER_PROFILE"
@@ -465,10 +629,18 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         )
         # Readings that arrive late, for hours two weeks back, and a meter not seen before
         _insert_readings(cursor, late_first)
-        cls.late_call_results = [run_daily() for _ in range(2)]
+        cls.late_call_results = []
+        for call in (1, 2):
+            cls.late_call_results.append(run_daily())
+            classify_from_sink(
+                f"late readings, call {call}",
+                SECOND_RUN_AT,
+                cls.late_call_results[-1],
+            )
         # The next day: nothing new to classify; the new meter's thin profile is rebuilt
         set_run_at(DAY_AFTER_RUN_AT)
         cls.day_after_call_result = run_daily()
+        classify_from_sink("day after", DAY_AFTER_RUN_AT, cls.day_after_call_result)
         # A run in the next calendar month, after more late readings: some for hours more than 30 days back, and
         # some on a clock day where as many readings of another meter lost their value
         set_run_at(NEXT_MONTH_RUN_AT)
@@ -481,6 +653,7 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         """)
         cls.nulled_rows = cursor.rowcount
         cls.next_month_call_result = run_daily()
+        classify_from_sink("next month", NEXT_MONTH_RUN_AT, cls.next_month_call_result)
         # Facts about the detection rows as the daily runs wrote them, before the recompute replaces them
         # and before missing-flowtime loses some
         cls.detection_facts = cls._detection_facts()
@@ -512,6 +685,13 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2026-10-01'::DATE, '2026-12-02'::DATE, FALSE)"
         )
         cls.refused_recompute_result = cursor.fetchone()[0]
+        year_range = (datetime.date(2026, 10, 1), datetime.date(2026, 12, 1))
+        try:
+            replace_from_sink(*year_range, allow_removal=False)
+            cls.sink_refusal = None
+        except Exception as error:
+            cls.sink_refusal = str(error)
+        compare("refused recompute")
         cls.rows_after_refused_recompute = tuple(cls._query(fingerprint)[0])
         cls.too_late_rows_after_refused_recompute = cls._query(
             f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {too_late_hours}"
@@ -520,6 +700,8 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2026-10-01'::DATE, '2026-12-02'::DATE, TRUE)"
         )
         cls.recompute_result = cursor.fetchone()[0]
+        cls.sink_recompute_result = replace_from_sink(*year_range, allow_removal=True)
+        compare("recompute")
         cls.rows_after_recompute = tuple(cls._query(fingerprint)[0])
         cls.too_late_rows_after_recompute = cls._query(
             f"SELECT COUNT(*) FROM GLOBAL_IRRIGATION_DETECTION WHERE {too_late_hours}"
@@ -543,6 +725,10 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
             f"CALL {cls.qualified_schema}.RECOMPUTE_IRRIGATION('{ORG}', '2024-10-01'::DATE, '2024-11-01'::DATE, FALSE)"
         )
         cls.old_range_recompute_result = cursor.fetchone()[0]
+        cls.sink_old_range_recompute_result = replace_from_sink(
+            datetime.date(2024, 10, 1), datetime.date(2024, 10, 31), allow_removal=False
+        )
+        compare("recompute of an old range")
         cls.profiles_added_by_old_range = (
             cls._query("SELECT COUNT(*) FROM IRRIGATION_METER_PROFILE")[0][0]
             - profiles_before
@@ -738,6 +924,11 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
                     GROUP BY 1
                 """)
             },
+            "fraction_rows": sorted(tuple(row) for row in cls._query("""
+                    SELECT DISTINCT TOTAL_READING, NON_IRRIGATION_READING, IRRIGATION_READING
+                    FROM GLOBAL_IRRIGATION_DETECTION
+                    WHERE DEVICE_ID = 'fractional'
+                """)),
             "negative_hour": tuple(cls._query(f"""
                 SELECT TOTAL_READING, NON_IRRIGATION_READING, IRRIGATION_READING
                 FROM GLOBAL_IRRIGATION_DETECTION
@@ -971,6 +1162,64 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         # 4d and 4e: every row carries its instant
         self.assertEqual([(ORG, rows, 0)], [tuple(row) for row in with_instant])
         self.assertEqual([0], [row[2] for row in without_flowtime])
+
+    def test_sink_detection_leaves_the_same_rows_as_the_procedures(self):
+        self.assertEqual(11, len(self.sink_differences))
+        for step, differences in self.sink_differences.items():
+            with self.subTest(step=step):
+                self.assertEqual({}, differences)
+
+    def test_sink_row_rule_gives_what_the_function_gives(self):
+        grid = irrigation_amount_grid()
+        values = ",\n".join(
+            f"({i}, {_float_sql(reading)}, {_float_sql(baseline)}, "
+            f"{'NULL' if gate is None else gate}, {_float_sql(override)})"
+            for i, (reading, baseline, gate, override) in enumerate(grid)
+        )
+        # The sink's expression names the reading u, the profile p and the district override o
+        judged = self._query(f"""
+            WITH grid AS (
+                SELECT column1 AS id, column2::FLOAT AS interval_value, column3::FLOAT AS baseline,
+                       column4::BOOLEAN AS passes_gate, column5::FLOAT AS override
+                FROM VALUES {values}
+            )
+            SELECT u.id,
+                   {self.qualified_schema}.IRRIGATION_AMOUNT(
+                       u.interval_value, p.baseline, p.passes_gate, o.override),
+                   {IRRIGATION_AMOUNT_SQL}
+            FROM grid u
+            JOIN grid p ON p.id = u.id
+            JOIN grid o ON o.id = u.id
+        """)
+        self.assertEqual(len(grid), len(judged))
+        different = [
+            (grid[i], of_function, of_sink)
+            for i, of_function, of_sink in judged
+            if of_function != of_sink
+            or abs(of_function - modelled_irrigation_amount(*grid[i])) > 1e-9
+        ]
+        self.assertEqual([], different[:10], f"{len(different)} values differ")
+
+    def test_fractional_readings_are_rounded_to_four_decimals(self):
+        # The non-irrigation part is rounded after the subtraction: 20.7654 - 19.5309 would be 1.2345
+        self.assertEqual(
+            [(1.2346, 1.2346, 0.0), (3.3333, 3.3333, 0.0), (20.7654, 1.2346, 19.5309)],
+            self.detection_facts["fraction_rows"],
+        )
+
+    def test_sink_recompute_answers_as_the_procedure_does(self):
+        self.assertIsNotNone(self.sink_refusal)
+        self.assertIn(
+            f"(0 without FLOWTIME, {self.nulled_rows} whose reading has lost its value, "
+            "0 whose reading is gone)",
+            self.sink_refusal,
+        )
+        # Both end with the rows deleted and inserted
+        for theirs, ours in (
+            (self.recompute_result, self.sink_recompute_result),
+            (self.old_range_recompute_result, self.sink_old_range_recompute_result),
+        ):
+            self.assertEqual(theirs.split(": ")[1], ours.split(": ")[1])
 
     def test_district_list_as_shipped(self):
         # Eight agencies and the demo agency; Long Beach has the lowest override and Roseville the highest
