@@ -65,6 +65,8 @@ Until the mode is `live`, the production table is written by the Snowflake task,
 
 The data quality check `snowflake-irrigation-detection-coverage` notifies when a reading of the last 29 full Pacific days, of an org with an override, has no detection row. Older readings without one, back to 200 days, are logged as needing a recompute and do not fail it. Enable it (`cli.py config add-data-quality-checks <sink_id> snowflake-irrigation-detection-coverage`) only once the detection mode is `live`: while the Snowflake task runs at 06:00 Pacific, readings loaded after it wait until the next morning, and the check would notify every night. Even when live it can fail for a harmless reason: readings loaded after the org's daily detection, by a manual or backfill run or an extract that finishes late, stay unclassified until the next daily run. It does not cover Water Town, which is not a configured source; its demo DAG makes its own comparison every day.
 
+To move detection from the Snowflake task to the DAGs, or back, follow the [cutover runbook](irrigation-detection-cutover.md).
+
 ---
 
 ## Airflow Integration
