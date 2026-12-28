@@ -3,8 +3,14 @@ from datetime import datetime, timedelta
 from airflow.decorators import dag, task
 from airflow.models.param import Param
 from airflow.notifications.basenotifier import BaseNotifier
+from airflow.utils.state import TaskInstanceState
+from airflow.utils.trigger_rule import TriggerRule
 
-from amiadapters.adapters.base import DEFAULT_SCHEDULE_CRONTAB, BaseAMIAdapter
+from amiadapters.adapters.base import (
+    DEFAULT_SCHEDULE_CRONTAB,
+    BaseAMIAdapter,
+)
+from amiadapters.configuration.models import IrrigationDetectionMode
 
 # Window over which default-scheduled extracts are spread, divided evenly
 # by the number of configured orgs. Sized to give ~30-minute spacing at
@@ -15,6 +21,12 @@ from amiadapters.adapters.base import DEFAULT_SCHEDULE_CRONTAB, BaseAMIAdapter
 # window when it gets too tight for the observed heavy-phase durations.
 STAGGER_WINDOW_START_HOUR = 12
 STAGGER_WINDOW_MINUTES = 270
+
+# One slot, so only one task writes irrigation detection at a time. Created by hand: Airflow
+# never schedules a task whose pool does not exist, so no task may name it until detection
+# runs from the DAGs.
+IRRIGATION_DETECTION_POOL = "irrigation_detection"
+IRRIGATION_DETECTION_TIMEOUT = timedelta(hours=2)
 
 
 def staggered_schedule(schedule_crontab: str, org_index: int, org_count: int) -> str:
@@ -35,6 +47,22 @@ def staggered_schedule(schedule_crontab: str, org_index: int, org_count: int) ->
     hour = (STAGGER_WINDOW_START_HOUR + offset_minutes // 60) % 24
     minute = offset_minutes % 60
     return f"{minute} {hour} * * *"
+
+
+def irrigation_detection_extract_name(
+    mode: IrrigationDetectionMode, adapter: BaseAMIAdapter
+) -> str | None:
+    """
+    Name of the one scheduled extract of an org whose DAG detects irrigation: standard, or the
+    first when none has that name. None when the org's DAGs do not detect it.
+    """
+    if (
+        mode == IrrigationDetectionMode.SNOWFLAKE_TASK
+        or adapter.irrigation_district_override is None
+    ):
+        return None
+    names = [extract.name for extract in adapter.scheduled_extracts()]
+    return "standard" if "standard" in names else names[0]
 
 
 def manual_run_params(max_extract_days: int) -> dict:
@@ -73,12 +101,15 @@ def ami_control_dag_factory(
     interval=timedelta(days=2),
     lag=timedelta(days=0),
     backfill_params=None,
+    detects_irrigation=False,
 ):
     """
     Factory for AMI control meter read DAGs that run on different schedules:
     - The regular run, which refreshes recent data
     - The backfill runs, which run more frequently and attempt to backfill data
     - Manual runs whose range can be parameterized in the Airflow UI
+
+    With detects_irrigation, irrigation is detected between the load and the post processing.
     """
 
     # Only a manual DAG (built with manual_run_params) takes a start date and a number of
@@ -120,24 +151,50 @@ def ami_control_dag_factory(
             adapter.load_transformed(run_id)
 
         @task()
+        def detect_irrigation(adapter: BaseAMIAdapter, **context):
+            run_id = context["dag_run"].run_id
+            adapter.detect_irrigation(run_id)
+
+        @task()
         def post_process(**context):
+            if detects_irrigation:
+                # This task then runs however its upstream tasks ended, so that a failed
+                # detection does not stop it. A failed load still must.
+                _require_success(context["dag_run"], load_task_ids)
             run_id = context["dag_run"].run_id
             start, end = _calculate_extract_range(adapter, context, interval, lag)
             adapter.post_process(run_id, start, end)
 
         # Set sequence of tasks for this utility
-        (
-            extract.override(task_id=f"extract-{adapter.name()}")(adapter)
-            >> transform.override(task_id=f"transform-{adapter.name()}")(adapter)
-            >> [
-                # Run load tasks in parallel
-                load_raw.override(task_id=f"load-raw-{adapter.name()}")(adapter),
-                load_transformed.override(task_id=f"load-transformed-{adapter.name()}")(
-                    adapter
-                ),
-            ]
-            >> post_process.override(task_id=f"post-process-{adapter.name()}")()
-        )
+        transformed = extract.override(task_id=f"extract-{adapter.name()}")(
+            adapter
+        ) >> transform.override(task_id=f"transform-{adapter.name()}")(adapter)
+        load_task_ids = [
+            f"load-raw-{adapter.name()}",
+            f"load-transformed-{adapter.name()}",
+        ]
+        # Run load tasks in parallel
+        loads = [
+            load_raw.override(task_id=load_task_ids[0])(adapter),
+            load_transformed.override(task_id=load_task_ids[1])(adapter),
+        ]
+        transformed >> loads
+
+        post_process_id = f"post-process-{adapter.name()}"
+        if detects_irrigation:
+            (
+                loads
+                >> detect_irrigation.override(
+                    task_id=f"detect-irrigation-{adapter.name()}",
+                    pool=IRRIGATION_DETECTION_POOL,
+                    execution_timeout=IRRIGATION_DETECTION_TIMEOUT,
+                )(adapter)
+                >> post_process.override(
+                    task_id=post_process_id, trigger_rule=TriggerRule.ALL_DONE
+                )()
+            )
+        else:
+            loads >> post_process.override(task_id=post_process_id)()
 
         def _calculate_extract_range(
             adapter: BaseAMIAdapter,
@@ -177,3 +234,22 @@ def ami_control_dag_factory(
             )
 
     return ami_control_dag()
+
+
+def _require_success(dag_run, task_ids: list[str]):
+    states = {}
+    for task_id in task_ids:
+        task_instance = dag_run.get_task_instance(task_id)
+        states[task_id] = task_instance.state if task_instance else None
+    not_loaded = {
+        task_id: state
+        for task_id, state in states.items()
+        if state != TaskInstanceState.SUCCESS
+    }
+    if not_loaded:
+        raise Exception(
+            "Not post processing, the load did not succeed: "
+            + ", ".join(
+                f"{task_id} is {state}" for task_id, state in not_loaded.items()
+            )
+        )

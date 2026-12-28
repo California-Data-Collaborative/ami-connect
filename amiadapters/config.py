@@ -21,6 +21,7 @@ from amiadapters.configuration.models import (
     BackfillConfiguration,
     ConfiguredStorageSink,
     IntermediateOutputType,
+    IrrigationDetectionMode,
     LocalIntermediateOutputControllerConfiguration,
     MetricsConfigurationBase,
     NotificationsConfiguration,
@@ -482,6 +483,9 @@ class AMIAdapterConfiguration:
 
     def should_run_post_processor(self) -> bool:
         return self._pipeline_configuration.should_run_post_processor
+
+    def irrigation_detection_mode(self) -> IrrigationDetectionMode:
+        return self._pipeline_configuration.irrigation_detection_mode
 
     def task_output_controller(self):
         return self._task_output_controller
