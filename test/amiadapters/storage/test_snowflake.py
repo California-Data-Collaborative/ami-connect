@@ -1384,3 +1384,45 @@ class TestSnowflakeStorageSinkIrrigationDetection(BaseTestCase):
         ((sql, binds),) = self.statements()
         self.assertIn("where org_id in (?, ?) and interval_value > 0", sql)
         self.assertEqual(["a", "b"], binds)
+
+    def test_first_reading_day__is_the_pacific_day_or_none(self):
+        self.cursor.fetchone.return_value = ("2025-03-01",)
+        self.assertEqual(datetime.date(2025, 3, 1), self.sink.first_reading_day())
+        self.cursor.fetchone.return_value = (None,)
+        self.assertIsNone(self.sink.first_reading_day())
+
+        for sql, binds in self.statements():
+            self.assertIn("where org_id = ?", sql)
+            self.assertEqual(["org-id"], binds)
+
+    def test_count_readings__covers_whole_pacific_days(self):
+        self.sink.count_readings(
+            datetime.date(2026, 10, 31), datetime.date(2026, 11, 1)
+        )
+
+        ((_, binds),) = self.statements()
+        self.assertEqual(
+            ["org-id", "2026-10-31T00:00:00-07:00", "2026-11-02T00:00:00-08:00"],
+            binds,
+        )
+
+    def test_irrigation_shares__reads_only_the_orgs_asked_about(self):
+        self.cursor.fetchall.return_value = [("a", 10, 2, 1)]
+
+        self.assertEqual({"a": (10, 2, 1)}, self.sink.irrigation_shares(["a", "b"]))
+
+        ((sql, binds),) = self.statements()
+        self.assertIn("where source in (?, ?)", sql)
+        self.assertEqual(["a", "b"], binds)
+
+    def test_is_detected_by_snowflake_task__asks_the_district_list_for_this_org(self):
+        for count, expected in ((1, True), (0, False)):
+            self.cursor.fetchone.return_value = (count,)
+            self.assertEqual(expected, self.sink.is_detected_by_snowflake_task())
+
+        for sql, binds in self.statements():
+            self.assertEqual(
+                "select count(*) from table(wavelet.irrigation_district_overrides()) where org = ?",
+                sql,
+            )
+            self.assertEqual(["org-id"], binds)

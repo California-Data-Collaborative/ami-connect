@@ -464,6 +464,14 @@ class S3IntermediateOutputControllerConfiguration(
         return s3_bucket_name
 
 
+def validate_irrigation_district_override(source_name: str, override: float):
+    if not (math.isfinite(override) and override > 0):
+        raise ValueError(
+            f"{source_name} irrigation_district_override must be a finite number above 0, "
+            f"got {override}. 0 is refused because the detection rule silently reads it as 16."
+        )
+
+
 ##############################################################################
 # Sources (Add your adapter's non-secret configuration schema here)
 ##############################################################################
@@ -511,11 +519,9 @@ class SourceConfigBase:
                 f"{self.org_id} ({self.type}) max_extract_days must be a positive integer, got {self.max_extract_days}"
             )
 
-        override = self.irrigation_district_override
-        if override is not None and not (math.isfinite(override) and override > 0):
-            raise ValueError(
-                f"{self.org_id} ({self.type}) irrigation_district_override must be a finite number above 0, "
-                f"got {override}. 0 is refused because the detection rule silently reads it as 16."
+        if self.irrigation_district_override is not None:
+            validate_irrigation_district_override(
+                f"{self.org_id} ({self.type})", self.irrigation_district_override
             )
 
         if not ConfiguredAMISourceTypes.are_valid_storage_sinks_for_type(

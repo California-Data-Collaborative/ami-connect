@@ -55,6 +55,14 @@ Every source has a `max_extract_days` setting, the most days of data one manual 
 
 A source may have an `irrigation_district_override` setting, a positive number of cubic feet: a jump of at least that much above a meter's baseline is irrigation in any season. A source without it gets no irrigation detection from ami-connect. Set it with `cli.py config update-source <org_id> --config irrigation_district_override=<cf>` and remove it with `cli.py config update-source <org_id> --unset irrigation_district_override`. 0 is refused, because the detection rule reads 0 as 16. Deploy the code before setting it: a server running older code cannot parse a source with a setting it does not know, and would load no DAGs. For the same reason, unset it before rolling the code back.
 
+To onboard a district to irrigation detection, once its source is loading readings:
+
+1. Look at its readings and choose an override: `python cli.py irrigation-profile --org-id <org_id>`. It only reads.
+2. Classify its history and build its events: `python cli.py backfill-irrigation-detection --org-id <org_id> --override <cf>`. It writes the production detection table, from the first reading through today unless `--start-date` or `--end-date` say otherwise, in windows of 30 days. If it fails, run it again. It refuses an org that already has an override and, while the detection mode is `snowflake_task` or `shadow`, a district listed in the Snowflake task's `IRRIGATION_DISTRICT_OVERRIDES`, which that task already writes; it also refuses when it cannot read that list. Check the printed shares against the other districts.
+3. Set the override: `python cli.py config update-source <org_id> --config irrigation_district_override=<cf>`. What this starts depends on the pipeline's irrigation detection mode: in `live` it turns on the daily detection into the production table, and in `shadow` it only feeds the shadow table. Afterwards, recompute a range with the event-resync DAG (`recompute_detection`).
+
+Until the mode is `live`, the production table is written by the Snowflake task, so a new district also has to be added to its list: `IRRIGATION_DISTRICT_OVERRIDES` in `sql/irrigation_detection_profile.sql`, with that function replaced in Snowflake. Until then it gets no daily production detection, and the event-resync DAG cannot recompute it either.
+
 ---
 
 ## Airflow Integration

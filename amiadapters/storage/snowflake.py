@@ -27,6 +27,8 @@ READINGS_TABLE = "ami_connect.readings"
 # Snowflake task
 SHADOW_DETECTION_TABLE = "wavelet.global_irrigation_detection_shadow"
 PROFILE_TABLE = "wavelet.irrigation_meter_profile"
+# The Snowflake task's own list of the orgs it detects, to be dropped with the task
+TASK_DISTRICTS_FUNCTION = "wavelet.irrigation_district_overrides"
 # Size of each window when recomputing irrigation history
 IRRIGATION_BACKFILL_WINDOW_DAYS = 30
 
@@ -1786,6 +1788,72 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
             where org_id in ({", ".join("?" for _ in org_ids)})
               and interval_value > 0
             group by org_id
+            """,
+            list(org_ids),
+        )
+        return {row[0]: tuple(row[1:]) for row in cursor.fetchall()}
+
+    def is_detected_by_snowflake_task(self) -> bool:
+        """
+        Whether the Snowflake task's district list names this org. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"select count(*) from table({TASK_DISTRICTS_FUNCTION}()) where org = ?",
+            [self.org_id],
+        )
+        return cursor.fetchone()[0] > 0
+
+    def first_reading_day(self) -> date:
+        """
+        Pacific day of this org's first reading with a value, or None without any. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select to_char(convert_timezone('America/Los_Angeles', min(flowtime))::date, 'YYYY-MM-DD')
+            from {self.readings_table}
+            where org_id = ? and interval_value is not null
+            """,
+            [self.org_id],
+        )
+        day = cursor.fetchone()[0]
+        return date.fromisoformat(day) if day else None
+
+    def count_readings(self, first_day: date, last_day: date) -> int:
+        """
+        This org's readings with a value on the Pacific days first_day..last_day. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select count(*)
+            from {self.readings_table}
+            where org_id = ? and interval_value is not null
+              and flowtime >= ?::timestamp_tz and flowtime < ?::timestamp_tz
+            """,
+            [
+                self.org_id,
+                self._pacific_midnight(first_day).isoformat(),
+                self._pacific_midnight(last_day + timedelta(days=1)).isoformat(),
+            ],
+        )
+        return cursor.fetchone()[0]
+
+    def irrigation_shares(self, org_ids: List[str]) -> dict:
+        """
+        org_id -> (hours, irrigating hours, hours at the 100 cap) of all its detection rows, for
+        the given orgs that have any. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select source, count(*),
+                   count_if(irrigation_reading > 0),
+                   count_if(irrigation_reading >= 100)
+            from {self.detection_table}
+            where source in ({", ".join("?" for _ in org_ids)})
+            group by source
             """,
             list(org_ids),
         )
