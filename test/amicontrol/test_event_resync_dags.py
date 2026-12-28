@@ -1,6 +1,7 @@
 import datetime
 from unittest.mock import MagicMock
 
+from amiadapters.configuration.models import IrrigationDetectionMode
 from amiadapters.storage.snowflake import SnowflakeStorageSink
 from amicontrol.dags.event_resync_dags import (
     EventResyncRequest,
@@ -159,3 +160,93 @@ class TestEventResyncDag(BaseTestCase):
 
         self.sink.request_event_resync.assert_called_once()
         self.other_sink.request_event_resync.assert_called_once()
+
+
+class TestEventResyncDagWhenDetectionIsLive(BaseTestCase):
+
+    def setUp(self):
+        self.adapter, self.sink = adapter_with_sink("org-a")
+        self.adapter.irrigation_district_override = 12.0
+        self.other_adapter, self.other_sink = adapter_with_sink("org-b")
+        self.other_adapter.irrigation_district_override = 9.0
+        self.dag = event_resync_dag_factory(
+            [self.adapter, self.other_adapter],
+            None,
+            irrigation_detection_mode=IrrigationDetectionMode.LIVE,
+        )
+
+    def recompute(self, **overrides):
+        dag_run = MagicMock()
+        dag_run.logical_date = datetime.datetime(
+            2026, 4, 15, 18, tzinfo=datetime.timezone.utc
+        )
+        self.dag.get_task("recompute_detection").python_callable(
+            params=params(recompute_detection=True, **overrides), dag_run=dag_run
+        )
+
+    def test_replaces_from_the_sink_with_each_orgs_override(self):
+        self.recompute(org_ids=["org-a", "org-b"], allow_removal=True)
+
+        first, last = datetime.date(2026, 3, 1), datetime.date(2026, 3, 31)
+        self.sink.replace_irrigation_hours.assert_called_once_with(
+            12.0, first, last, True
+        )
+        self.other_sink.replace_irrigation_hours.assert_called_once_with(
+            9.0, first, last, True
+        )
+        # Which would wait for the suspended Snowflake task
+        self.sink.recompute_irrigation_detection.assert_not_called()
+        self.other_sink.recompute_irrigation_detection.assert_not_called()
+
+    def test_an_org_without_an_override_stops_the_run_before_any_write(self):
+        self.other_adapter.irrigation_district_override = None
+
+        with self.assertRaisesRegex(ValueError, "org-b"):
+            self.recompute(org_ids=["org-a", "org-b"])
+
+        self.sink.replace_irrigation_hours.assert_not_called()
+
+    def test_only_the_recompute_takes_the_pool(self):
+        self.assertEqual(
+            {
+                "recompute_detection": "irrigation_detection",
+                "rebuild_events": "default_pool",
+                "request_wavelet_resync": "default_pool",
+            },
+            {task.task_id: task.pool for task in self.dag.tasks},
+        )
+        self.assertEqual(
+            {
+                "recompute_detection": datetime.timedelta(hours=6),
+                "rebuild_events": None,
+                "request_wavelet_resync": None,
+            },
+            {task.task_id: task.execution_timeout for task in self.dag.tasks},
+        )
+        self.assertIn(
+            "stops after 6 hours",
+            self.dag.params.get_param("recompute_detection").description,
+        )
+
+    def test_the_other_modes_name_no_pool(self):
+        for mode in (
+            IrrigationDetectionMode.SNOWFLAKE_TASK,
+            IrrigationDetectionMode.SHADOW,
+        ):
+            dag = event_resync_dag_factory(
+                [self.adapter], None, irrigation_detection_mode=mode
+            )
+            with self.subTest(mode=mode):
+                self.assertEqual({"default_pool"}, {t.pool for t in dag.tasks})
+                self.assertEqual({None}, {t.execution_timeout for t in dag.tasks})
+
+    def test_shadow_mode_recomputes_with_the_procedure(self):
+        self.dag = event_resync_dag_factory(
+            [self.adapter],
+            None,
+            irrigation_detection_mode=IrrigationDetectionMode.SHADOW,
+        )
+        self.recompute()
+
+        self.sink.recompute_irrigation_detection.assert_called_once()
+        self.sink.replace_irrigation_hours.assert_not_called()

@@ -1,5 +1,5 @@
 from datetime import date, datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytz
 
@@ -345,6 +345,48 @@ class TestDetectIrrigation(BaseTestCase):
         extender, _ = extender_with(cursor)
         with self.assertRaisesRegex(Exception, "changed nothing"):
             extender.detect_irrigation(NOW)
+
+
+class TestDetectIrrigationFromTheSink(BaseTestCase):
+
+    def extender(self, unclassified):
+        cursor = FakeCursor([("with readings as", unclassified)])
+        sink = Mock()
+        sink.readings_table = "ami_connect.readings"
+        sink.detection_table = "wavelet.global_irrigation_detection"
+        sink.sink_config.connection.return_value.cursor.return_value = cursor
+        extender = DemoDataExtender(
+            DemoAgency(
+                org_id="DEMO", base_year=2025, irrigation_district_override=12.0
+            ),
+            sink,
+            "ami_connect.meters",
+            "wavelet.recompute_irrigation",
+            detects_from_sink=True,
+        )
+        return extender, sink, cursor
+
+    def test_replaces_the_unclassified_days_from_the_sink(self):
+        extender, sink, cursor = self.extender([("2026-12-03",), ("2026-12-11",)])
+
+        extender.detect_irrigation(NOW)
+
+        self.assertEqual(
+            [
+                call(12.0, day, day, allow_removal=False)
+                for day in (date(2026, 12, 3), date(2026, 12, 11))
+            ],
+            sink.replace_irrigation_hours.call_args_list,
+        )
+        self.assertEqual([], cursor.started_with("call"))
+
+    def test_runs_at_the_hour_of_the_suspended_task(self):
+        extender, sink, _ = self.extender([("2026-12-11",)])
+
+        # 14:10 UTC in December is 06:10 Pacific
+        extender.detect_irrigation(datetime(2026, 12, 12, 14, 10, tzinfo=pytz.utc))
+
+        sink.replace_irrigation_hours.assert_called_once()
 
 
 class TestPostProcess(BaseTestCase):

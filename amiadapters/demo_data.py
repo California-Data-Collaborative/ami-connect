@@ -4,8 +4,9 @@ Keep a demo agency's AMI data current.
 A demo agency has one real year of hourly readings (its base year) and no source that delivers new ones. Each
 day the days that are over and not yet loaded get the readings of the same calendar days of the base year, and
 everything derived from readings is then built the way it is for an agency with a real source: irrigation
-detection with RECOMPUTE_IRRIGATION, then the storage sink's post processor over the last 30 days (meter scores,
-leak events, irrigation events), the window BaseAMIAdapter.post_process uses.
+detection with RECOMPUTE_IRRIGATION (or the sink's port of it, once detection is live), then the storage
+sink's post processor over the last 30 days (meter scores, leak events, irrigation events), the window
+BaseAMIAdapter.post_process uses.
 
 Copying always from the base year, rather than from one year before each day, means a day that is never loaded
 does not leave a gap in later years. A target day without a source day (February 29) gets no readings.
@@ -51,6 +52,8 @@ DETECTION_TASK_HOUR_PACIFIC = 6
 class DemoAgency:
     org_id: str
     base_year: int
+    # The agency has no configured source to take its irrigation_district_override from
+    irrigation_district_override: float = None
 
     def __post_init__(self):
         # dateadd('year', n, ...) moves February 29 onto February 28, which would double that day's readings
@@ -68,11 +71,13 @@ class DemoDataExtender:
         sink: SnowflakeStorageSink,
         meters_table: str,
         recompute_procedure: str,
+        detects_from_sink: bool = False,
     ):
         """
         The readings and detection tables are the sink's. meters_table and recompute_procedure have no default:
         the procedure writes to the detection table it was created for, so a sink pointed at copies of the tables
-        needs the copies' meters table and procedure named with it.
+        needs the copies' meters table and procedure named with it. With detects_from_sink, the sink recomputes
+        detection instead of the procedure.
         """
         self.agency = agency
         self.sink = sink
@@ -80,6 +85,7 @@ class DemoDataExtender:
         self.detection_table = sink.detection_table
         self.meters_table = meters_table
         self.recompute_procedure = recompute_procedure
+        self.detects_from_sink = detects_from_sink
 
     def copy_readings(self, now: datetime = None):
         """
@@ -130,7 +136,12 @@ class DemoDataExtender:
         """
         now = now or datetime.now(pytz.utc)
         pacific_now = now.astimezone(pytz.timezone(PACIFIC))
-        if pacific_now.hour == DETECTION_TASK_HOUR_PACIFIC and pacific_now.minute < 30:
+        # From the sink, detection is live: the task is suspended and the DAG's pool keeps writers apart
+        if (
+            not self.detects_from_sink
+            and pacific_now.hour == DETECTION_TASK_HOUR_PACIFIC
+            and pacific_now.minute < 30
+        ):
             raise Exception(
                 "The irrigation detection task runs at 06:00 Pacific; run this after 06:30"
             )
@@ -167,6 +178,14 @@ class DemoDataExtender:
             return
         # One call per run of consecutive days, so no classified day between two unclassified ones is rewritten
         for first, last in consecutive_ranges(unclassified):
+            if self.detects_from_sink:
+                self.sink.replace_irrigation_hours(
+                    self.agency.irrigation_district_override,
+                    first,
+                    last,
+                    allow_removal=False,
+                )
+                continue
             cur.execute(
                 f"call {self.recompute_procedure}('{self.agency.org_id}', '{first}'::date, "
                 f"'{last + timedelta(days=1)}'::date, false)"

@@ -92,7 +92,11 @@ for backfill in backfills:
 #######################################################
 # Event resync DAG: rebuild events for a range and ask Wavelet to resync them
 #######################################################
-event_resync_dag_factory(utility_adapters, on_failure_sns_notifier)
+event_resync_dag_factory(
+    utility_adapters,
+    on_failure_sns_notifier,
+    irrigation_detection_mode=config.irrigation_detection_mode(),
+)
 
 #######################################################
 # Data quality check DAG
@@ -114,6 +118,7 @@ demo_data_dag_factory(
     config.should_run_post_processor(),
     schedule=DEMO_DATA_SCHEDULE,
     on_failure_sns_notifier=on_failure_sns_notifier,
+    irrigation_detection_mode=config.irrigation_detection_mode(),
 )
 
 #######################################################

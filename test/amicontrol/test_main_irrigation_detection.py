@@ -91,3 +91,22 @@ class TestMainIrrigationDetection(BaseTestCase):
                     [f"{org}-ami-meter-read-dag-standard" for org in with_override],
                     sorted(self.detection_tasks(dags)),
                 )
+
+    def test_resync_and_demo_recompute_take_the_pool_only_when_live(self):
+        for mode in IrrigationDetectionMode:
+            with self.subTest(mode=mode):
+                dags, _ = self.build(mode)
+                pooled = {
+                    (dag_id, task.task_id)
+                    for dag_id, dag in dags.items()
+                    for task in dag.tasks
+                    if task.pool == "irrigation_detection"
+                    and not task.task_id.startswith("detect-irrigation")
+                }
+                expected = set()
+                if mode == IrrigationDetectionMode.LIVE:
+                    expected = {
+                        ("event-resync", "recompute_detection"),
+                        ("WATERTOWNWATERDISTRICT-demo-data-dag", "detect_irrigation"),
+                    }
+                self.assertEqual(expected, pooled)

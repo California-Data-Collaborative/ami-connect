@@ -8,11 +8,13 @@ from airflow.models.param import Param
 from airflow.notifications.basenotifier import BaseNotifier
 
 from amiadapters.adapters.base import BaseAMIAdapter
+from amiadapters.configuration.models import IrrigationDetectionMode
 from amiadapters.storage.snowflake import (
     EVENT_RESYNC_ENVIRONMENTS,
     EVENT_TYPES,
     SnowflakeStorageSink,
 )
+from amicontrol.dags.meter_read_dags import IRRIGATION_DETECTION_POOL
 
 PACIFIC = pytz.timezone("America/Los_Angeles")
 
@@ -21,8 +23,25 @@ PACIFIC = pytz.timezone("America/Los_Angeles")
 # The limit keeps two days in hand, for a rebuild that finishes a day or two after it was triggered.
 MAX_END_DATE_AGE_DAYS = 28
 
+# Once detection is live the recompute holds the only slot of the detection pool, so it has
+# to end. Longer than the daily task's limit, as long ranges are legitimate here.
+RECOMPUTE_TIMEOUT = timedelta(hours=6)
 
-def event_resync_params(org_ids: List[str]) -> dict:
+
+def event_resync_params(org_ids: List[str], live: bool = False) -> dict:
+    if live:
+        recompute_note = (
+            f"It takes the {IRRIGATION_DETECTION_POOL} pool, so it never runs beside the daily "
+            "detection. Every org requested needs an irrigation_district_override. It stops after "
+            f"{RECOMPUTE_TIMEOUT // timedelta(hours=1)} hours; orgs already finished keep their result. "
+            "Meanwhile the daily detection of every org with an override waits, and so does its post "
+            "processing."
+        )
+    else:
+        recompute_note = (
+            "It waits while the daily detection task (06:00 Pacific) runs or is due within two hours; "
+            "a recompute longer than that can still overlap it, so trigger long ones in the afternoon."
+        )
     return {
         "org_ids": Param(
             type="array",
@@ -63,8 +82,7 @@ def event_resync_params(org_ids: List[str]) -> dict:
             type="boolean",
             description=(
                 "Recompute irrigation detection for the range first (needs irrigation in event_types). "
-                "It waits while the daily detection task (06:00 Pacific) runs or is due within two hours; "
-                "a recompute longer than that can still overlap it, so trigger long ones in the afternoon."
+                + recompute_note
             ),
         ),
         "allow_removal": Param(
@@ -106,6 +124,7 @@ def event_resync_params(org_ids: List[str]) -> dict:
 def event_resync_dag_factory(
     adapters: List[BaseAMIAdapter],
     on_failure_sns_notifier: BaseNotifier,
+    irrigation_detection_mode: IrrigationDetectionMode = IrrigationDetectionMode.SNOWFLAKE_TASK,
 ):
     """
     A manually triggered DAG that propagates a change in AMI data or event logic: recompute
@@ -113,11 +132,13 @@ def event_resync_dag_factory(
     ask Wavelet to resync those events, environment by environment.
     """
     adapters_by_org = {adapter.org_id: adapter for adapter in adapters}
+    # Once detection is live, the recompute writes what the daily DAGs write
+    live = irrigation_detection_mode == IrrigationDetectionMode.LIVE
 
     @dag(
         dag_id="event-resync",
         schedule=None,
-        params=event_resync_params(sorted(adapters_by_org)),
+        params=event_resync_params(sorted(adapters_by_org), live),
         catchup=False,
         # One run at a time: a later run waits its turn, so this DAG never takes more than one
         # task slot from the daily runs
@@ -135,9 +156,29 @@ def event_resync_dag_factory(
             request = EventResyncRequest.from_context(context)
             if request.handoff_only or not request.recompute_detection:
                 return
-            for sink in request.sinks(adapters_by_org):
-                sink.recompute_irrigation_detection(
-                    request.first_day, request.last_day, request.allow_removal
+            if not live:
+                for sink in request.sinks(adapters_by_org):
+                    sink.recompute_irrigation_detection(
+                        request.first_day, request.last_day, request.allow_removal
+                    )
+                return
+            # Every org is checked before any is written
+            without_override = [
+                org_id
+                for org_id in request.org_ids
+                if adapters_by_org[org_id].irrigation_district_override is None
+            ]
+            if without_override:
+                raise ValueError(
+                    f"No irrigation_district_override for {', '.join(without_override)}: "
+                    "nothing was recomputed for any org"
+                )
+            for org_id, sink in request.org_sinks(adapters_by_org):
+                sink.replace_irrigation_hours(
+                    adapters_by_org[org_id].irrigation_district_override,
+                    request.first_day,
+                    request.last_day,
+                    request.allow_removal,
                 )
 
         @task()
@@ -167,7 +208,15 @@ def event_resync_dag_factory(
                     requested_by=context["dag_run"].run_id,
                 )
 
-        recompute_detection() >> rebuild_events() >> request_wavelet_resync()
+        # The pool is named only when live: see IRRIGATION_DETECTION_POOL
+        recompute = (
+            recompute_detection.override(
+                pool=IRRIGATION_DETECTION_POOL, execution_timeout=RECOMPUTE_TIMEOUT
+            )
+            if live
+            else recompute_detection
+        )
+        recompute() >> rebuild_events() >> request_wavelet_resync()
 
     return event_resync_dag()
 
@@ -217,6 +266,10 @@ class EventResyncRequest:
         )
 
     def sinks(self, adapters_by_org: dict) -> List[SnowflakeStorageSink]:
+        return [sink for _, sink in self.org_sinks(adapters_by_org)]
+
+    def org_sinks(self, adapters_by_org: dict) -> list:
+        """(org_id, sink) for every Snowflake sink of the requested orgs."""
         sinks = []
         for org_id in self.org_ids:
             org_sinks = [
@@ -226,5 +279,5 @@ class EventResyncRequest:
             ]
             if not org_sinks:
                 raise ValueError(f"{org_id} has no Snowflake sink")
-            sinks.extend(org_sinks)
+            sinks.extend((org_id, sink) for sink in org_sinks)
         return sinks
