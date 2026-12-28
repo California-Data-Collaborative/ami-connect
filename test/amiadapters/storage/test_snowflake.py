@@ -2,7 +2,7 @@ import datetime
 import logging
 import json
 import re
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytz
 
@@ -10,8 +10,10 @@ from amiadapters.adapters.beacon import BEACON_RAW_SNOWFLAKE_LOADER
 from amiadapters.metrics.base import NOOP_METRICS
 from amiadapters.models import DataclassJSONEncoder, GeneralMeter, GeneralMeterRead
 from amiadapters.outputs.base import ExtractOutput
+from amiadapters.storage.base import BaseAMIDataQualityCheck
 from amiadapters.storage.snowflake import (
     IRRIGATION_STATEMENT_TIMEOUT_SECONDS,
+    SnowflakeIrrigationDetectionCoverageCheck,
     SnowflakeStorageSink,
 )
 from test.base_test_case import BaseTestCase
@@ -1426,3 +1428,86 @@ class TestSnowflakeStorageSinkIrrigationDetection(BaseTestCase):
                 sql,
             )
             self.assertEqual(["org-id"], binds)
+
+
+class TestSnowflakeIrrigationDetectionCoverageCheck(BaseTestCase):
+
+    TODAY = datetime.date(2026, 12, 28)
+
+    def setUp(self):
+        self.connection = Mock()
+        self.cursor = Mock()
+        self.connection.cursor.return_value = self.cursor
+        self.check = SnowflakeIrrigationDetectionCoverageCheck(
+            self.connection, today=self.TODAY
+        )
+
+    def run_check(self, gaps, orgs=("org-a", "org-b")):
+        self.cursor.fetchall.side_effect = [[(org,) for org in orgs], gaps]
+        with patch("amiadapters.storage.snowflake.logger") as logger:
+            passed = self.check.check()
+        return passed, "\n".join(c.args[0] for c in logger.info.call_args_list)
+
+    def test_is_registered_by_name_and_queries_nothing_until_run(self):
+        connection = Mock()
+
+        checks = BaseAMIDataQualityCheck.get_all_checks_by_name(connection)
+
+        check = checks["snowflake-irrigation-detection-coverage"]
+        self.assertTrue(check.notify_on_failure())
+        connection.cursor.assert_not_called()
+
+    def test_reads_the_orgs_with_an_override_then_both_tables_within_bounds(self):
+        passed, _ = self.run_check([])
+
+        self.assertTrue(passed)
+        orgs_call, gaps_call = self.cursor.execute.call_args_list
+        self.assertIn(
+            "where config:irrigation_district_override::float is not null",
+            orgs_call.args[0],
+        )
+        sql, binds = " ".join(gaps_call.args[0].split()), gaps_call.args[1]
+        self.assertIn("from wavelet.global_irrigation_detection where source in", sql)
+        self.assertIn("from readings r", sql)
+        # A reading is classified only by the row of its own org, device and instant
+        self.assertIn(
+            ") d on d.source = r.org_id and d.device_id = r.device_id and d.flowtime = r.flowtime "
+            "where r.org_id in",
+            sql,
+        )
+        self.assertEqual(2, sql.count("flowtime >= ?::timestamp_tz"))
+        self.assertEqual(sql.count("?"), len(binds))
+        start, end = "2026-06-11T00:00:00-07:00", "2026-12-28T00:00:00-08:00"
+        self.assertEqual(["org-a", "org-b", start, end] * 2, binds)
+
+    def test_fails_on_a_gap_in_the_last_29_days(self):
+        # The oldest of the 29 days
+        passed, logs = self.run_check([("org-a", datetime.date(2026, 11, 29), 5)])
+
+        self.assertFalse(passed)
+        self.assertIn("org-a 2026-11-29: 5", logs)
+        self.assertNotIn("backfill", logs)
+
+    def test_logs_older_gaps_without_failing(self):
+        passed, logs = self.run_check([("org-a", datetime.date(2026, 11, 28), 5)])
+
+        self.assertTrue(passed)
+        self.assertIn("org-a 2026-11-28: 5", logs)
+        self.assertIn("need a backfill", logs)
+
+    def test_caps_the_logged_org_days(self):
+        day = datetime.date(2026, 12, 27)
+        gaps = [("org-a", day - datetime.timedelta(days=n), 2) for n in range(29)]
+        gaps += [("org-b", day, 1)] * 5
+
+        _, logs = self.run_check(gaps)
+
+        self.assertIn("63 readings on 34 org days", logs)
+        self.assertIn("and 4 more org days", logs)
+
+    def test_passes_without_an_org_that_has_an_override(self):
+        passed, logs = self.run_check([], orgs=())
+
+        self.assertTrue(passed)
+        self.assertIn("No org has an irrigation_district_override", logs)
+        self.cursor.execute.assert_called_once()

@@ -48,6 +48,12 @@ DETECTION_TASK_MARGIN_HOURS = 2
 DETECTION_TASK_POLL_SECONDS = 60
 DETECTION_TASK_MAX_POLLS = 180
 
+# The irrigation detection coverage check: full Pacific days before today that must be
+# classified, how far back older gaps are looked for, and most gaps of each kind it logs
+COVERAGE_CHECK_DAYS = 29
+COVERAGE_BACKFILL_LOOKBACK_DAYS = 200
+COVERAGE_MAX_LOGGED = 30
+
 # Irrigation detection, ported from sql/irrigation_detection_profile.sql, which documents the rules
 PACIFIC = pytz.timezone("America/Los_Angeles")
 # The daily run classifies the readings since midnight Pacific this many days back
@@ -2312,3 +2318,99 @@ class SnowflakeReadingsHaveNoDataGapsCheck(BaseAMIDataQualityCheck):
                 f"Org {org_id} has {number_of_rows} rows on {date}. Reporting threshold is {float(local_threshold) * float(percent_of_threshold_before_reporting_gap)}."
             )
         return count == 0
+
+
+class SnowflakeIrrigationDetectionCoverageCheck(BaseAMIDataQualityCheck):
+    """
+    Assert that every recent reading of the orgs with an irrigation_district_override has a
+    detection row. To be enabled only once detection is live (see docs/pipeline.md).
+    """
+
+    def __init__(
+        self,
+        connection,
+        readings_table_name: str = "readings",
+        detection_table_name: str = DETECTION_TABLE,
+        sources_table_name: str = "configuration_sources",
+        today: date = None,
+    ):
+        super().__init__(connection)
+        self.readings_table_name = readings_table_name
+        self.detection_table_name = detection_table_name
+        self.sources_table_name = sources_table_name
+        # Pacific date; the day the check runs when not given
+        self.today = today
+
+    def name(self) -> str:
+        return "snowflake-irrigation-detection-coverage"
+
+    def notify_on_failure(self) -> bool:
+        return True
+
+    def check(self) -> bool:
+        cursor = self.connection.cursor()
+        cursor.execute(f"""
+            select org_id
+            from {self.sources_table_name}
+            where config:irrigation_district_override::float is not null
+            order by org_id
+            """)
+        orgs = [row[0] for row in cursor.fetchall()]
+        if not orgs:
+            logger.info(
+                "No org has an irrigation_district_override, no irrigation detection to check"
+            )
+            return True
+
+        today = self.today or datetime.now(PACIFIC).date()
+        recent_start = today - timedelta(days=COVERAGE_CHECK_DAYS)
+        start, end = (
+            PACIFIC.localize(datetime.combine(day, clock_time())).isoformat()
+            for day in (today - timedelta(days=COVERAGE_BACKFILL_LOOKBACK_DAYS), today)
+        )
+        placeholders = ", ".join("?" for _ in orgs)
+        cursor.execute(
+            f"""
+            select r.org_id,
+                   convert_timezone('America/Los_Angeles', r.flowtime)::date as day,
+                   count(*)
+            from {self.readings_table_name} r
+            left join (
+                select source, device_id, flowtime
+                from {self.detection_table_name}
+                where source in ({placeholders})
+                  and flowtime >= ?::timestamp_tz and flowtime < ?::timestamp_tz
+            ) d on d.source = r.org_id and d.device_id = r.device_id and d.flowtime = r.flowtime
+            where r.org_id in ({placeholders})
+              and r.interval_value is not null
+              and r.flowtime >= ?::timestamp_tz and r.flowtime < ?::timestamp_tz
+              and d.device_id is null
+            group by 1, 2
+            order by 2 desc, 1
+            """,
+            [*orgs, start, end, *orgs, start, end],
+        )
+        gaps = cursor.fetchall()
+        recent = [gap for gap in gaps if gap[1] >= recent_start]
+        older = [gap for gap in gaps if gap[1] < recent_start]
+        self._log_gaps(recent, f"since {recent_start} without a detection row")
+        # The daily detection does not go back this far, so these do not fail the check
+        self._log_gaps(
+            older,
+            f"before {recent_start} without a detection row; they need a backfill: the event-resync "
+            "DAG with recompute_detection from the first of these days",
+        )
+        return not recent
+
+    def _log_gaps(self, gaps: list, description: str):
+        """gaps: (org_id, day, count) rows, newest day first."""
+        if not gaps:
+            return
+        total = sum(count for _, _, count in gaps)
+        logger.info(
+            f"{total} readings on {len(gaps)} org days {description}. Newest first:"
+        )
+        for org_id, day, count in gaps[:COVERAGE_MAX_LOGGED]:
+            logger.info(f"  {org_id} {day}: {count}")
+        if len(gaps) > COVERAGE_MAX_LOGGED:
+            logger.info(f"  and {len(gaps) - COVERAGE_MAX_LOGGED} more org days")

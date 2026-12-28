@@ -12,6 +12,8 @@ irrigation steps on them, and checks:
   call at the same moment on their own copies of the detection and profile tables, leave the same rows;
   and the sink's row rule gives what the function IRRIGATION_AMOUNT gives over a grid of values around
   each of its limits (irrigation_amount_grid);
+- the coverage check: it passes when every reading is classified, and fails once a recent detection row is
+  gone;
 - events: those that cross the seam between two post-processor windows stay whole, and leaks are
   not stacked.
 
@@ -43,7 +45,11 @@ import pytz
 from amiadapters.configuration.base import create_snowflake_connection
 from amiadapters.configuration.models import ConfiguredStorageSink, SnowflakeSecrets
 from amiadapters.metrics.base import NOOP_METRICS
-from amiadapters.storage.snowflake import IRRIGATION_AMOUNT_SQL, SnowflakeStorageSink
+from amiadapters.storage.snowflake import (
+    IRRIGATION_AMOUNT_SQL,
+    SnowflakeIrrigationDetectionCoverageCheck,
+    SnowflakeStorageSink,
+)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ENV = "AMI_CONNECT__SNOWFLAKE_CI_"
@@ -422,6 +428,15 @@ def _detection_objects(qualified_schema, run_at):
     ]
 
 
+def _sources_table():
+    """The statement of sql/configuration.sql that creates the table of configured sources."""
+    return re.search(
+        r"^CREATE TABLE if not exists configuration_sources \(.*?^\);",
+        _read_sql("configuration.sql"),
+        flags=re.DOTALL | re.MULTILINE,
+    ).group(0)
+
+
 def _shipped_district_list(qualified_schema):
     """The district list exactly as the SQL file has it, under another name, to see that it compiles."""
     sql = _read_sql("irrigation_detection_profile.sql")
@@ -740,6 +755,30 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
                        COUNT(*), COUNT_IF(IRRIGATION_READING > 0), MAX(IRRIGATION_READING)
                 FROM GLOBAL_IRRIGATION_DETECTION WHERE DEVICE_ID = 'retired'
             """)[0])
+
+        # The coverage check, while every reading has its row, on a copy of the detection table. Its day is the
+        # fixture's last run, whatever day the test runs.
+        cursor.execute(_sources_table())
+        cursor.execute(f"""
+            INSERT INTO configuration_sources (type, org_id, timezone, config)
+            SELECT 'test', '{ORG}', 'UTC', PARSE_JSON('{{"irrigation_district_override": {OVERRIDE}}}')
+        """)
+        cursor.execute(
+            "CREATE TABLE coverage_detection AS SELECT * FROM GLOBAL_IRRIGATION_DETECTION"
+        )
+        coverage = SnowflakeIrrigationDetectionCoverageCheck(
+            cls.conn,
+            readings_table_name="READINGS",
+            detection_table_name="coverage_detection",
+            today=_instant(SECOND_RUN_AT).date(),
+        )
+        cls.coverage_passed = coverage.check()
+        cursor.execute("""
+            DELETE FROM coverage_detection
+            WHERE DEVICE_ID = 'utc-irrigates' AND FLOWTIME = '2026-11-20 12:00 +00:00'::TIMESTAMP_TZ
+        """)
+        cls.coverage_rows_deleted = cursor.rowcount
+        cls.coverage_passed_without_the_row = coverage.check()
 
         cursor.execute(f"""
             UPDATE GLOBAL_IRRIGATION_DETECTION SET FLOWTIME = NULL
@@ -1168,6 +1207,11 @@ class SnowflakePostprocessorBehaviorTest(unittest.TestCase):
         for step, differences in self.sink_differences.items():
             with self.subTest(step=step):
                 self.assertEqual({}, differences)
+
+    def test_coverage_check_fails_once_a_recent_detection_row_is_gone(self):
+        self.assertTrue(self.coverage_passed)
+        self.assertEqual(1, self.coverage_rows_deleted)
+        self.assertFalse(self.coverage_passed_without_the_row)
 
     def test_sink_row_rule_gives_what_the_function_gives(self):
         grid = irrigation_amount_grid()
