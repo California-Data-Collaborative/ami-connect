@@ -272,6 +272,88 @@ def backfill_irrigation(
     logger.info(f"Finished recomputing irrigation events for {len(adapters)} adapters")
 
 
+def _irrigation_orgs(org_id: str):
+    """
+    The org's configured adapter and Snowflake sink, and the override of every other org that
+    has one configured.
+    """
+    adapters = AMIAdapterConfiguration.from_database().adapters()
+    matching = [a for a in adapters if a.org_id == org_id]
+    if len(matching) != 1:
+        _refuse(f"No configured adapter for org_id {org_id}")
+    sinks = [
+        s for s in matching[0].storage_sinks if isinstance(s, SnowflakeStorageSink)
+    ]
+    if len(sinks) != 1:
+        _refuse(f"Expected one Snowflake sink for {org_id}, found {len(sinks)}")
+    others = {
+        a.org_id: a.irrigation_district_override
+        for a in adapters
+        if a.org_id != org_id and a.irrigation_district_override is not None
+    }
+    return matching[0], sinks[0], others
+
+
+def _refuse(message: str):
+    typer.echo(message, err=True)
+    raise typer.Exit(code=1)
+
+
+@app.command()
+@sets_environment_from_profile
+def irrigation_profile(
+    org_id: Annotated[str, typer.Option(help="Org to describe.")],
+    profile: ANNOTATION__PROFILE = None,
+):
+    """
+    Describe an org's readings, to choose a new district's irrigation_district_override.
+    Writes nothing.
+    """
+    adapter, sink, others = _irrigation_orgs(org_id)
+    readings = sink.irrigation_reading_profile()
+    if not readings["rows"]:
+        _refuse(f"No readings for {org_id}")
+
+    typer.echo(f"Readings of {org_id}")
+    typer.echo(f"  rows:          {readings['rows']:,}")
+    typer.echo(f"  devices:       {readings['devices']:,}")
+    typer.echo(f"  first reading: {readings['first_reading']}")
+    typer.echo(f"  last reading:  {readings['last_reading']}")
+    typer.echo(
+        f"  daily coverage: {readings['days_with_readings']:,} of {readings['days_spanned']:,} days "
+        f"have readings; median {float(readings['median_devices_per_day']):,.0f} devices a day"
+    )
+    typer.echo(
+        "  reporting interval: "
+        + (
+            ", ".join(f"{m} min ({share:.1%})" for m, share in readings["intervals"])
+            or "unknown"
+        )
+    )
+    typer.echo(
+        "  stored UTC offsets: "
+        + ", ".join(f"{offset} ({count:,})" for offset, count in readings["offsets"])
+    )
+
+    overrides = {org_id: adapter.irrigation_district_override} | others
+    percentiles = sink.interval_value_percentiles(list(overrides))
+    typer.echo("")
+    typer.echo("Interval values above 0, in the unit stored (CF)")
+    typer.echo(
+        f"  {'org_id':<30}{'P10':>9}{'P50':>9}{'P90':>9}{'P99':>9}{'override':>10}"
+    )
+    for org, override in overrides.items():
+        values = percentiles.get(org)
+        columns = (
+            "".join(f"{value:>9.2f}" for value in values)
+            if values
+            else f"{'no readings above 0':>36}"
+        )
+        typer.echo(
+            f"  {org:<30}{columns}{'-' if override is None else f'{override:g}':>10}"
+        )
+
+
 @app.command()
 @sets_environment_from_profile
 def download_intermediate_output(

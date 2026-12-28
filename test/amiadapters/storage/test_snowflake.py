@@ -1357,3 +1357,30 @@ class TestSnowflakeStorageSinkIrrigationDetection(BaseTestCase):
             self.replace()
 
         self.assertEqual(["profiles"], self.starts())
+
+    def test_irrigation_reading_profile__reads_only_and_only_this_org(self):
+        self.cursor.fetchone.side_effect = [
+            (100, 2, "first", "last"),
+            (4, 5, 2),
+        ]
+        self.cursor.fetchall.side_effect = [[(60, 0.9)], [("-08:00", 100)]]
+
+        result = self.sink.irrigation_reading_profile()
+
+        self.assertEqual(100, result["rows"])
+        self.assertEqual([(60, 0.9)], result["intervals"])
+        for sql, binds in self.statements():
+            self.assertTrue(sql.startswith("select"), sql)
+            self.assertIn("where org_id = ?", sql)
+            self.assertEqual(["org-id"], binds)
+
+    def test_interval_value_percentiles__binds_the_orgs_asked_about(self):
+        self.cursor.fetchall.return_value = [("a", 1, 2, 3, 4)]
+
+        self.assertEqual(
+            {"a": (1, 2, 3, 4)}, self.sink.interval_value_percentiles(["a", "b"])
+        )
+
+        ((sql, binds),) = self.statements()
+        self.assertIn("where org_id in (?, ?) and interval_value > 0", sql)
+        self.assertEqual(["a", "b"], binds)

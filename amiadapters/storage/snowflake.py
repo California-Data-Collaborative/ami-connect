@@ -1697,6 +1697,100 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
     def _pacific_midnight(self, day: date) -> datetime:
         return PACIFIC.localize(datetime.combine(day, clock_time()))
 
+    def irrigation_reading_profile(self) -> dict:
+        """
+        What this org's readings look like, to judge whether irrigation can be detected on them
+        and to choose its district override. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select count(*), count(distinct device_id),
+                   to_char(min(flowtime), 'YYYY-MM-DD HH24:MI TZH:TZM'),
+                   to_char(max(flowtime), 'YYYY-MM-DD HH24:MI TZH:TZM')
+            from {self.readings_table}
+            where org_id = ?
+            """,
+            [self.org_id],
+        )
+        rows, devices, first_reading, last_reading = cursor.fetchone()
+        cursor.execute(
+            f"""
+            select count(*), datediff('day', min(day), max(day)) + 1, median(devices)
+            from (
+                select convert_timezone('America/Los_Angeles', flowtime)::date as day,
+                       count(distinct device_id) as devices
+                from {self.readings_table}
+                where org_id = ?
+                group by 1
+            )
+            """,
+            [self.org_id],
+        )
+        days_with_readings, days_spanned, median_devices_per_day = cursor.fetchone()
+        cursor.execute(
+            f"""
+            select minutes, count(*) / sum(count(*)) over ()
+            from (
+                select datediff(
+                           'minute', lag(flowtime) over (partition by device_id order by flowtime), flowtime
+                       ) as minutes
+                from {self.readings_table}
+                where org_id = ?
+            )
+            where minutes is not null
+            group by minutes
+            order by 2 desc
+            limit 3
+            """,
+            [self.org_id],
+        )
+        intervals = [(minutes, float(share)) for minutes, share in cursor.fetchall()]
+        cursor.execute(
+            f"""
+            select to_char(flowtime, 'TZH:TZM') as utc_offset, count(*)
+            from {self.readings_table}
+            where org_id = ?
+            group by 1
+            order by 2 desc
+            """,
+            [self.org_id],
+        )
+        offsets = [(offset, count) for offset, count in cursor.fetchall()]
+        return {
+            "rows": rows,
+            "devices": devices,
+            "first_reading": first_reading,
+            "last_reading": last_reading,
+            "days_with_readings": days_with_readings,
+            "days_spanned": days_spanned,
+            "median_devices_per_day": median_devices_per_day,
+            "intervals": intervals,
+            "offsets": offsets,
+        }
+
+    def interval_value_percentiles(self, org_ids: List[str]) -> dict:
+        """
+        org_id -> (P10, P50, P90, P99) of its interval values above 0, for the given orgs that
+        have any. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select org_id,
+                   percentile_cont(0.1) within group (order by interval_value),
+                   percentile_cont(0.5) within group (order by interval_value),
+                   percentile_cont(0.9) within group (order by interval_value),
+                   percentile_cont(0.99) within group (order by interval_value)
+            from {self.readings_table}
+            where org_id in ({", ".join("?" for _ in org_ids)})
+              and interval_value > 0
+            group by org_id
+            """,
+            list(org_ids),
+        )
+        return {row[0]: tuple(row[1:]) for row in cursor.fetchall()}
+
     def request_event_resync(
         self,
         environments: List[str],
