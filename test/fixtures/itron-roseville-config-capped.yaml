@@ -6,6 +6,7 @@ sources:
   s3_prefix: my-prefix/
   s3_region: us-east-1
   max_extract_days: "21"
+  irrigation_district_override: "12.5"
   sinks:
   - my_snowflake_instance
 

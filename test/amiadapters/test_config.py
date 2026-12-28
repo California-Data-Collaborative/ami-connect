@@ -12,7 +12,7 @@ from amiadapters.config import (
     find_config_yaml,
     find_secrets_yaml,
 )
-from amiadapters.configuration.models import NoopMetricsConfiguration
+from amiadapters.configuration.models import NoopMetricsConfiguration, SourceConfigBase
 from amiadapters.adapters.itron_roseville import ItronRosevilleAdapter
 from amiadapters.adapters.metersense import MetersenseAdapter
 from amiadapters.adapters.sentryx import SentryxAdapter
@@ -169,6 +169,41 @@ class TestConfig(BaseTestCase):
         )
         self.assertEqual(21, config._sources[0].max_extract_days)
         self.assertEqual(21, config.adapters()[0].max_extract_days)
+
+    def test_irrigation_district_override__defaults_when_not_configured(self):
+        config = AMIAdapterConfiguration.from_yaml(
+            self.get_fixture_path("itron-roseville-config.yaml"),
+            self.get_fixture_path("itron-roseville-secrets.yaml"),
+        )
+        self.assertIsNone(config._sources[0].irrigation_district_override)
+        self.assertIsNone(config.adapters()[0].irrigation_district_override)
+
+    def test_irrigation_district_override__configured_value_is_coerced_and_passed_to_adapter(
+        self,
+    ):
+        config = AMIAdapterConfiguration.from_yaml(
+            self.get_fixture_path("itron-roseville-config-capped.yaml"),
+            self.get_fixture_path("itron-roseville-secrets.yaml"),
+        )
+        self.assertEqual(12.5, config._sources[0].irrigation_district_override)
+        self.assertEqual(12.5, config.adapters()[0].irrigation_district_override)
+
+    def test_irrigation_district_override__rejects_values_that_are_not_positive_numbers(
+        self,
+    ):
+        raw_source = {
+            "org_id": "org1",
+            "type": "beacon_360",
+            "secrets": None,
+            "sinks": [],
+            "task_output_controller": None,
+            "metrics": None,
+        }
+        for value in [0, "0", -1, "nan", "inf", "-inf", "abc"]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                SourceConfigBase.from_dict(
+                    raw_source | {"irrigation_district_override": value}
+                )
 
     def test_can_instantiate_itron_roseville_via_yaml(self):
         config = AMIAdapterConfiguration.from_yaml(

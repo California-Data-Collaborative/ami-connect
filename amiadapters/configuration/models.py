@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from enum import Enum
 import json
+import math
 from typing import Any, Dict, List, Optional, Union
 
 import pytz
@@ -465,6 +466,9 @@ class SourceConfigBase:
     # its whole payload in memory, and a payload that does not fit freezes the host). Required
     # by add-source. Set with `cli.py config update-source <org_id> --config max_extract_days=<n>`.
     max_extract_days: Optional[int] = field(default=None, kw_only=True)
+    # A jump of at least this many CF above a meter's baseline is irrigation in any season.
+    # None means no irrigation detection for the org.
+    irrigation_district_override: Optional[float] = field(default=None, kw_only=True)
 
     def validate(self) -> None:
         """
@@ -484,6 +488,13 @@ class SourceConfigBase:
         if self.max_extract_days is not None and self.max_extract_days < 1:
             raise ValueError(
                 f"{self.org_id} ({self.type}) max_extract_days must be a positive integer, got {self.max_extract_days}"
+            )
+
+        override = self.irrigation_district_override
+        if override is not None and not (math.isfinite(override) and override > 0):
+            raise ValueError(
+                f"{self.org_id} ({self.type}) irrigation_district_override must be a finite number above 0, "
+                f"got {override}. 0 is refused because the detection rule silently reads it as 16."
             )
 
         if not ConfiguredAMISourceTypes.are_valid_storage_sinks_for_type(
@@ -530,6 +541,10 @@ class SourceConfigBase:
             kwargs["chunk_hours"] = int(kwargs["chunk_hours"])
         if kwargs.get("max_extract_days") is not None:
             kwargs["max_extract_days"] = int(kwargs["max_extract_days"])
+        if kwargs.get("irrigation_district_override") is not None:
+            kwargs["irrigation_district_override"] = float(
+                kwargs["irrigation_district_override"]
+            )
         # ---- end transforms ----
 
         config = config_cls(**kwargs)
@@ -540,7 +555,7 @@ class SourceConfigBase:
     def type_specific_config_dict(self) -> Dict[str, Any]:
         # Base fields have their own columns in configuration_sources, except the ones
         # listed here, which every source type shares but which are stored in its config.
-        stored_in_config = {"max_extract_days"}
+        stored_in_config = {"max_extract_days", "irrigation_district_override"}
         base_field_names = {f.name for f in fields(SourceConfigBase)} - stored_in_config
         return {
             f.name: getattr(self, f.name)

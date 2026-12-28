@@ -503,6 +503,107 @@ class TestDatabase(BaseTestCase):
         self.assertEqual(21, json.loads(params[1])["max_extract_days"])
 
     @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_update_source_configuration_saves_irrigation_district_override(
+        self, mock_get_source
+    ):
+        mock_get_source.return_value = [
+            ("id1", "beacon_360", "org1", "UTC", json.dumps({}))
+        ]
+        update_source_configuration(
+            self.mock_connection,
+            {"org_id": "org1", "irrigation_district_override": "12.5"},
+        )
+        _, params = self.mock_cursor.execute.call_args_list[-1][0]
+        self.assertEqual(12.5, json.loads(params[1])["irrigation_district_override"])
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_update_source_configuration_keeps_saved_irrigation_district_override(
+        self, mock_get_source
+    ):
+        saved = {"irrigation_district_override": 12.5}
+        mock_get_source.return_value = [
+            ("id1", "beacon_360", "org1", "UTC", json.dumps(saved))
+        ]
+        update_source_configuration(
+            self.mock_connection, {"org_id": "org1", "timezone": "America/Chicago"}
+        )
+        _, params = self.mock_cursor.execute.call_args_list[-1][0]
+        self.assertEqual(12.5, json.loads(params[1])["irrigation_district_override"])
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_update_source_configuration_unset_removes_only_that_key(
+        self, mock_get_source
+    ):
+        saved = {
+            "use_raw_data_cache": False,
+            "max_extract_days": 21,
+            "irrigation_district_override": 12.5,
+        }
+        mock_get_source.return_value = [
+            ("id1", "beacon_360", "org1", "UTC", json.dumps(saved))
+        ]
+        update_source_configuration(
+            self.mock_connection,
+            {"org_id": "org1"},
+            unset=["irrigation_district_override"],
+        )
+        _, params = self.mock_cursor.execute.call_args_list[-1][0]
+        self.assertEqual(
+            {"use_raw_data_cache": False, "max_extract_days": 21},
+            json.loads(params[1]),
+        )
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_update_source_configuration_unset_of_a_setting_not_set_succeeds(
+        self, mock_get_source
+    ):
+        mock_get_source.return_value = [
+            ("id1", "beacon_360", "org1", "UTC", json.dumps({}))
+        ]
+        update_source_configuration(
+            self.mock_connection,
+            {"org_id": "org1"},
+            unset=["irrigation_district_override"],
+        )
+        _, params = self.mock_cursor.execute.call_args_list[-1][0]
+        self.assertNotIn("irrigation_district_override", json.loads(params[1]))
+
+    def test_update_source_configuration_refuses_to_unset_other_settings(self):
+        with self.assertRaises(ValueError) as ctx:
+            update_source_configuration(
+                self.mock_connection, {"org_id": "org1"}, unset=["max_extract_days"]
+            )
+        self.assertIn("Cannot unset max_extract_days", str(ctx.exception))
+        self.mock_cursor.execute.assert_not_called()
+
+    def test_update_source_configuration_refuses_to_set_and_unset_together(self):
+        with self.assertRaises(ValueError) as ctx:
+            update_source_configuration(
+                self.mock_connection,
+                {"org_id": "org1", "irrigation_district_override": "12"},
+                unset=["irrigation_district_override"],
+            )
+        self.assertIn("both set and unset", str(ctx.exception))
+        self.mock_cursor.execute.assert_not_called()
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_add_source_configuration_omits_unset_irrigation_district_override(
+        self, mock_get_source
+    ):
+        mock_get_source.return_value = []
+        add_source_configuration(
+            self.mock_connection,
+            {
+                "org_id": "CADC",
+                "type": "beacon_360",
+                "timezone": "UTC",
+                "max_extract_days": 21,
+            },
+        )
+        _, params = self.mock_cursor.execute.call_args[0]
+        self.assertNotIn("irrigation_district_override", json.loads(params[3]))
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
     def test_add_source_configuration_requires_max_extract_days(self, mock_get_source):
         mock_get_source.return_value = []
         with self.assertRaises(ValueError) as ctx:

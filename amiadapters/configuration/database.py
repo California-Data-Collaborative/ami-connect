@@ -12,6 +12,9 @@ from amiadapters.configuration.models import (
 
 logger = logging.getLogger(__name__)
 
+# Source settings that update_source_configuration may remove.
+UNSETTABLE_SOURCE_SETTINGS = ("irrigation_district_override",)
+
 
 def get_configuration(snowflake_connection) -> Tuple[
     List[Dict],
@@ -156,6 +159,9 @@ def add_source_configuration(connection, source_configuration: dict):
         )
 
     config = new_source.type_specific_config_dict()
+    # Code older than this setting cannot parse a source that has the key, even as null
+    if config["irrigation_district_override"] is None:
+        del config["irrigation_district_override"]
 
     logger.info(f"Adding new source {new_source}")
     cursor.execute(
@@ -176,10 +182,19 @@ def add_source_configuration(connection, source_configuration: dict):
         _associate_sinks_with_source(cursor, new_source.org_id, sink_ids)
 
 
-def update_source_configuration(connection, new_values: dict):
+def update_source_configuration(connection, new_values: dict, unset: List[str] = None):
     if not new_values.get("org_id"):
         raise ValueError(f"Source configuration is missing field: org_id")
     org_id = new_values["org_id"].lower()
+
+    unset = unset or []
+    for name in unset:
+        if name not in UNSETTABLE_SOURCE_SETTINGS:
+            raise ValueError(
+                f"Cannot unset {name}. Settings that can be unset: {', '.join(UNSETTABLE_SOURCE_SETTINGS)}"
+            )
+        if name in new_values:
+            raise ValueError(f"Cannot both set and unset {name}")
 
     # Retrieve existing so that we can preserve previous values that aren't
     # being updated
@@ -207,6 +222,8 @@ def update_source_configuration(connection, new_values: dict):
 
     # Overwrite with any provided new values, preserving the existing values
     updated_source_config.update(new_values)
+    for name in unset:
+        updated_source_config.pop(name, None)
 
     # Validate
     new_source = _create_and_validate_source_config_from_dict(updated_source_config)

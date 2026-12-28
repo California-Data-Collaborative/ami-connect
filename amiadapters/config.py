@@ -450,6 +450,13 @@ class AMIAdapterConfiguration:
             # BaseAMIAdapter.max_extract_days); adapters start with none set.
             if source.max_extract_days is not None and len(adapters) > built_before:
                 adapters[-1].max_extract_days = source.max_extract_days
+            if (
+                source.irrigation_district_override is not None
+                and len(adapters) > built_before
+            ):
+                adapters[-1].irrigation_district_override = (
+                    source.irrigation_district_override
+                )
 
         return adapters
 

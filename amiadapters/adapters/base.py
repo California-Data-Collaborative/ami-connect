@@ -75,6 +75,9 @@ class BaseAMIAdapter(ABC):
         # max_extract_days setting (set in AMIAdapterConfiguration.adapters). None: not set,
         # so the source gets no manual run DAG and backfills cannot be configured for it.
         self.max_extract_days = None
+        # From the source's irrigation_district_override setting (set alongside
+        # max_extract_days). None: no irrigation detection for this org.
+        self.irrigation_district_override = None
         self.output_controller = self._create_task_output_controller(
             configured_task_output_controller, org_id
         )

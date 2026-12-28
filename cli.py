@@ -440,6 +440,13 @@ def update_source(
             help="Type-specific config as key=value (repeatable)",
         ),
     ] = [],
+    unset: Annotated[
+        List[str],
+        typer.Option(
+            "--unset",
+            help="Setting to remove from the source (repeatable). Only irrigation_district_override can be unset.",
+        ),
+    ] = [],
     profile: ANNOTATION__PROFILE = None,
 ):
     """
@@ -456,7 +463,7 @@ def update_source(
 
     new_sink_configuration.update(parse_kv_pairs(config))
 
-    update_source_configuration(new_sink_configuration)
+    update_source_configuration(new_sink_configuration, unset)
 
 
 @config_app.command()

@@ -53,6 +53,8 @@ Each AMI source defined in configuration becomes its own set of pipeline DAGs in
 
 Every source has a `max_extract_days` setting, the most days of data one manual run or backfill chunk may extract for it (`cli.py config update-source <org_id> --config max_extract_days=<n>`; `add-source` requires it). A run holds its whole payload in memory through transform and load, and the Airflow host has no swap, so a payload that does not fit freezes the host instead of failing the task. Size the setting from the largest run of the source, or of a comparable source, that has completed on the host. A source's manual DAG takes a start date and a number of days; Airflow rejects more days than the setting allows before it creates a run, so a longer range is run as consecutive manual runs, each started after the previous one finishes. A source without the setting gets no manual DAG. `cli.py config update-backfill` rejects an `interval_days` above it. Scheduled runs are not affected.
 
+A source may have an `irrigation_district_override` setting, a positive number of cubic feet: a jump of at least that much above a meter's baseline is irrigation in any season. A source without it gets no irrigation detection from ami-connect. Set it with `cli.py config update-source <org_id> --config irrigation_district_override=<cf>` and remove it with `cli.py config update-source <org_id> --unset irrigation_district_override`. 0 is refused, because the detection rule reads 0 as 16. Deploy the code before setting it: a server running older code cannot parse a source with a setting it does not know, and would load no DAGs. For the same reason, unset it before rolling the code back.
+
 ---
 
 ## Airflow Integration
