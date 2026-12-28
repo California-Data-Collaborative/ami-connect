@@ -5,6 +5,7 @@ from typing import Dict, List, Tuple
 
 from amiadapters.configuration.models import (
     ConfiguredAMISourceTypes,
+    IrrigationDetectionMode,
     MetricsBackendType,
     PipelineConfiguration,
     SourceConfigBase,
@@ -124,6 +125,8 @@ def _parse_pipeline_configuration(all_config: dict) -> PipelineConfiguration:
         should_run_post_processor=row["run_post_processors"],
         should_publish_load_finished_events=row["publish_load_finished_events"],
         metrics_type=row["metrics_type"],
+        # .get: a database may not have the column yet, and the DAGs must still load
+        irrigation_detection_mode=row.get("irrigation_detection_mode"),
     )
 
 
@@ -416,6 +419,19 @@ def update_post_processor_configuration(connection, should_run_post_processor: b
         SET run_post_processors = ?
     """,
         (should_run_post_processor,),
+    )
+
+
+def update_irrigation_detection_configuration(connection, mode: str):
+    mode = IrrigationDetectionMode(mode)
+    cursor = connection.cursor()
+    _ensure_pipeline_config_row_exists(cursor)
+    cursor.execute(
+        """
+        UPDATE configuration_pipeline
+        SET irrigation_detection_mode = ?
+    """,
+        (mode.value,),
     )
 
 

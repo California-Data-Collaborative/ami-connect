@@ -15,6 +15,7 @@ from amiadapters.configuration.database import (
     update_backfill_configuration,
     update_metrics_configuration,
     update_notification_configuration,
+    update_irrigation_detection_configuration,
     update_post_processor_configuration,
     update_sink_configuration,
     update_source_configuration,
@@ -205,6 +206,53 @@ class TestDatabase(BaseTestCase):
         self.assertIsNone(pipeline_config.metrics_type)
         self.assertEqual(expected["notifications"], notifications)
         self.assertEqual(expected["backfills"], backfills)
+
+    def _irrigation_detection_mode_from_row(self, extra_columns):
+        def fetch(cursor, table_name):
+            rows = self.fake_fetch(cursor, table_name)
+            if table_name == "configuration_pipeline":
+                rows[0].update(extra_columns)
+            return rows
+
+        with patch(
+            "amiadapters.configuration.database._fetch_table", side_effect=fetch
+        ):
+            return get_configuration(MagicMock())[2].irrigation_detection_mode
+
+    def test_irrigation_detection_mode__defaults_without_the_column_or_value(self):
+        for columns in ({}, {"irrigation_detection_mode": None}):
+            with self.subTest(columns=columns):
+                self.assertEqual(
+                    "snowflake_task", self._irrigation_detection_mode_from_row(columns)
+                )
+
+    def test_irrigation_detection_mode__reads_each_mode(self):
+        for mode in ("snowflake_task", "shadow", "live"):
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    mode,
+                    self._irrigation_detection_mode_from_row(
+                        {"irrigation_detection_mode": mode}
+                    ),
+                )
+
+    def test_irrigation_detection_mode__refuses_an_unknown_mode(self):
+        with self.assertRaises(ValueError):
+            self._irrigation_detection_mode_from_row(
+                {"irrigation_detection_mode": "on"}
+            )
+
+    def test_update_irrigation_detection_configuration_executes_update(self):
+        update_irrigation_detection_configuration(self.mock_connection, "shadow")
+
+        sql, params = self.mock_cursor.execute.call_args[0]
+        self.assertIn("SET irrigation_detection_mode = ?", sql)
+        self.assertEqual(("shadow",), params)
+
+    def test_update_irrigation_detection_configuration_refuses_an_unknown_mode(self):
+        with self.assertRaises(ValueError):
+            update_irrigation_detection_configuration(self.mock_connection, "on")
+        self.mock_cursor.execute.assert_not_called()
 
     def test_update_task_output_configuration_valid_s3_configuration_executes_queries(
         self,

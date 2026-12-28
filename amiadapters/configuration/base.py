@@ -70,6 +70,13 @@ def update_post_processor_configuration(should_run_post_processor: bool):
     database.update_post_processor_configuration(connection, should_run_post_processor)
 
 
+def update_irrigation_detection_configuration(mode: str):
+    logger.info(f"Updating irrigation detection mode in database to {mode}")
+    all_secrets = secrets.get_secrets()
+    connection = create_snowflake_from_secrets(all_secrets)
+    database.update_irrigation_detection_configuration(connection, mode)
+
+
 def update_metrics_configuration(metrics_configuration: dict):
     logger.info(
         f"Updating metrics configuration in database to {metrics_configuration}"

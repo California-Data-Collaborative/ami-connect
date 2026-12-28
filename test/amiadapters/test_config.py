@@ -205,6 +205,24 @@ class TestConfig(BaseTestCase):
                     raw_source | {"irrigation_district_override": value}
                 )
 
+    def test_irrigation_detection_mode__defaults_to_the_snowflake_task(self):
+        config = AMIAdapterConfiguration.from_yaml(
+            self.get_fixture_path("itron-roseville-config.yaml"),
+            self.get_fixture_path("itron-roseville-secrets.yaml"),
+        )
+        self.assertEqual(
+            "snowflake_task", config._pipeline_configuration.irrigation_detection_mode
+        )
+
+    def test_irrigation_detection_mode__is_read_from_yaml(self):
+        config = AMIAdapterConfiguration.from_yaml(
+            self.get_fixture_path("itron-roseville-config-capped.yaml"),
+            self.get_fixture_path("itron-roseville-secrets.yaml"),
+        )
+        self.assertEqual(
+            "shadow", config._pipeline_configuration.irrigation_detection_mode
+        )
+
     def test_can_instantiate_itron_roseville_via_yaml(self):
         config = AMIAdapterConfiguration.from_yaml(
             self.get_fixture_path("itron-roseville-config.yaml"),

@@ -93,6 +93,7 @@ class AMIAdapterConfiguration:
                 "should_publish_load_finished_events", True
             ),
             metrics_type=pipeline.get("metrics_type"),
+            irrigation_detection_mode=pipeline.get("irrigation_detection_mode"),
         )
 
         return cls._make_instance(

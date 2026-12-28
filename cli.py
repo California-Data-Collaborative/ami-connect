@@ -28,6 +28,7 @@ from amiadapters.configuration.base import (
     remove_sink_configuration,
     remove_source_configuration,
     update_backfill_configuration,
+    update_irrigation_detection_configuration,
     update_metrics_configuration,
     update_notification_configuration,
     update_post_processor_configuration,
@@ -39,6 +40,7 @@ from amiadapters.configuration.base import (
 from amiadapters.configuration.env import set_global_aws_profile, set_global_aws_region
 from amiadapters.configuration.models import (
     IntermediateOutputType,
+    IrrigationDetectionMode,
     MetricsBackendType,
     SinkSecretsBase,
     SourceSecretsBase,
@@ -562,6 +564,21 @@ def update_post_processor(
     Toggles post processor "should run" configuration in database.
     """
     update_post_processor_configuration(should_run)
+
+
+@config_app.command()
+@sets_environment_from_profile
+def update_irrigation_detection(
+    mode: Annotated[
+        IrrigationDetectionMode,
+        typer.Argument(help="Who writes the irrigation detection table."),
+    ],
+    profile: Annotated[str, typer.Option(help=HELP_MESSAGE__PROFILE)] = None,
+):
+    """
+    Sets where irrigation detection runs, in database.
+    """
+    update_irrigation_detection_configuration(mode.value)
 
 
 @config_app.command()

@@ -20,6 +20,16 @@ class MetricsBackendType(str, Enum):
     CLOUDWATCH = "cloudwatch"
 
 
+class IrrigationDetectionMode(str, Enum):
+    """
+    Who writes the irrigation detection table.
+    """
+
+    SNOWFLAKE_TASK = "snowflake_task"  # The Snowflake task alone
+    SHADOW = "shadow"  # The task, while the DAGs write a shadow table to compare
+    LIVE = "live"  # The DAGs
+
+
 @dataclass
 class PipelineConfiguration:
     intermediate_output_type: IntermediateOutputType
@@ -29,6 +39,17 @@ class PipelineConfiguration:
     should_run_post_processor: bool
     should_publish_load_finished_events: bool
     metrics_type: MetricsBackendType
+    irrigation_detection_mode: IrrigationDetectionMode = (
+        IrrigationDetectionMode.SNOWFLAKE_TASK
+    )
+
+    def __post_init__(self):
+        # None: the setting is not stored
+        if self.irrigation_detection_mode is None:
+            self.irrigation_detection_mode = IrrigationDetectionMode.SNOWFLAKE_TASK
+        self.irrigation_detection_mode = IrrigationDetectionMode(
+            self.irrigation_detection_mode
+        )
 
 
 @dataclass
