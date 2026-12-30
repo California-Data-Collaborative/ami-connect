@@ -11,6 +11,7 @@ from amiadapters.configuration.models import BackfillConfiguration
 from amiadapters.configuration.models import ConfiguredStorageSink
 from amiadapters.configuration.models import ConfiguredStorageSinkType
 from amiadapters.configuration.models import IntermediateOutputType
+from amiadapters.configuration.models import IrrigationDetectionMode
 from amiadapters.configuration.models import MetricsConfigurationBase
 from amiadapters.configuration.models import PipelineConfiguration
 from amiadapters.events.base import EventPublisher
@@ -19,7 +20,11 @@ from amiadapters.outputs.base import ExtractOutput
 from amiadapters.outputs.local import LocalTaskOutputController
 from amiadapters.outputs.s3 import S3TaskOutputController
 from amiadapters.storage.base import BaseAMIStorageSink
-from amiadapters.storage.snowflake import SnowflakeStorageSink, RawSnowflakeLoader
+from amiadapters.storage.snowflake import (
+    SHADOW_DETECTION_TABLE,
+    SnowflakeStorageSink,
+    RawSnowflakeLoader,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +80,9 @@ class BaseAMIAdapter(ABC):
         # max_extract_days setting (set in AMIAdapterConfiguration.adapters). None: not set,
         # so the source gets no manual run DAG and backfills cannot be configured for it.
         self.max_extract_days = None
+        # From the source's irrigation_district_override setting (set alongside
+        # max_extract_days). None: no irrigation detection for this org.
+        self.irrigation_district_override = None
         self.output_controller = self._create_task_output_controller(
             configured_task_output_controller, org_id
         )
@@ -237,6 +245,32 @@ class BaseAMIAdapter(ABC):
                 )
             for sink in self.storage_sinks:
                 sink.store_transformed(run_id, meters, reads)
+
+    def detect_irrigation(self, run_id: str):
+        """
+        Classify the org's recent readings as irrigation or not, where the pipeline's
+        irrigation_detection_mode says to. Runs between the load and the post processing, which
+        builds irrigation events from the detection.
+        """
+        if not self.pipeline_configuration.should_run_post_processor:
+            logger.info("Skipping irrigation detection as post processors are off")
+            return
+        match self.pipeline_configuration.irrigation_detection_mode:
+            case IrrigationDetectionMode.LIVE:
+                target_table, refresh_profiles = None, True
+            case IrrigationDetectionMode.SHADOW:
+                # The Snowflake task still renews the profiles
+                target_table, refresh_profiles = SHADOW_DETECTION_TABLE, False
+            case mode:
+                logger.info(f"Skipping irrigation detection in mode {mode.value}")
+                return
+        for sink in self.storage_sinks:
+            if isinstance(sink, SnowflakeStorageSink):
+                sink.classify_irrigation_hours(
+                    self.irrigation_district_override,
+                    refresh_profiles=refresh_profiles,
+                    target_table=target_table,
+                )
 
     def post_process(
         self,

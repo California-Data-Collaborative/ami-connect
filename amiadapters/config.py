@@ -21,6 +21,7 @@ from amiadapters.configuration.models import (
     BackfillConfiguration,
     ConfiguredStorageSink,
     IntermediateOutputType,
+    IrrigationDetectionMode,
     LocalIntermediateOutputControllerConfiguration,
     MetricsConfigurationBase,
     NotificationsConfiguration,
@@ -93,6 +94,7 @@ class AMIAdapterConfiguration:
                 "should_publish_load_finished_events", True
             ),
             metrics_type=pipeline.get("metrics_type"),
+            irrigation_detection_mode=pipeline.get("irrigation_detection_mode"),
         )
 
         return cls._make_instance(
@@ -450,6 +452,13 @@ class AMIAdapterConfiguration:
             # BaseAMIAdapter.max_extract_days); adapters start with none set.
             if source.max_extract_days is not None and len(adapters) > built_before:
                 adapters[-1].max_extract_days = source.max_extract_days
+            if (
+                source.irrigation_district_override is not None
+                and len(adapters) > built_before
+            ):
+                adapters[-1].irrigation_district_override = (
+                    source.irrigation_district_override
+                )
 
         return adapters
 
@@ -474,6 +483,9 @@ class AMIAdapterConfiguration:
 
     def should_run_post_processor(self) -> bool:
         return self._pipeline_configuration.should_run_post_processor
+
+    def irrigation_detection_mode(self) -> IrrigationDetectionMode:
+        return self._pipeline_configuration.irrigation_detection_mode
 
     def task_output_controller(self):
         return self._task_output_controller

@@ -8,7 +8,7 @@ Run from root directory with:
 """
 
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import wraps
 import logging
 from pprint import pprint
@@ -28,6 +28,7 @@ from amiadapters.configuration.base import (
     remove_sink_configuration,
     remove_source_configuration,
     update_backfill_configuration,
+    update_irrigation_detection_configuration,
     update_metrics_configuration,
     update_notification_configuration,
     update_post_processor_configuration,
@@ -39,15 +40,21 @@ from amiadapters.configuration.base import (
 from amiadapters.configuration.env import set_global_aws_profile, set_global_aws_region
 from amiadapters.configuration.models import (
     IntermediateOutputType,
+    IrrigationDetectionMode,
     MetricsBackendType,
     SinkSecretsBase,
     SourceSecretsBase,
+    validate_irrigation_district_override,
 )
 from amiadapters.configuration.secrets import get_secrets, SecretType
 from amiadapters.events.base import EventSubscriber
 from amiadapters.outputs.local import LocalTaskOutputController
 from amiadapters.outputs.s3 import S3TaskOutputController
-from amiadapters.storage.snowflake import SnowflakeStorageSink
+from amiadapters.storage.snowflake import (
+    IRRIGATION_BACKFILL_WINDOW_DAYS,
+    PACIFIC,
+    SnowflakeStorageSink,
+)
 
 HELP_MESSAGE__PROFILE = "Name of pipeline profile to get configuration for. Expected to match the name of the AWS profile in your AWS credentials file."
 ANNOTATION__PROFILE = Annotated[
@@ -270,6 +277,237 @@ def backfill_irrigation(
     logger.info(f"Finished recomputing irrigation events for {len(adapters)} adapters")
 
 
+def _irrigation_orgs(org_id: str):
+    """
+    The org's configured adapter and Snowflake sink, the override of every other org that has
+    one configured, and the irrigation detection mode.
+    """
+    config = AMIAdapterConfiguration.from_database()
+    adapters = config.adapters()
+    matching = [a for a in adapters if a.org_id == org_id]
+    if len(matching) != 1:
+        _refuse(f"No configured adapter for org_id {org_id}")
+    sinks = [
+        s for s in matching[0].storage_sinks if isinstance(s, SnowflakeStorageSink)
+    ]
+    if len(sinks) != 1:
+        _refuse(f"Expected one Snowflake sink for {org_id}, found {len(sinks)}")
+    others = {
+        a.org_id: a.irrigation_district_override
+        for a in adapters
+        if a.org_id != org_id and a.irrigation_district_override is not None
+    }
+    return matching[0], sinks[0], others, config.irrigation_detection_mode()
+
+
+def _refuse(message: str):
+    typer.echo(message, err=True)
+    raise typer.Exit(code=1)
+
+
+@app.command()
+@sets_environment_from_profile
+def irrigation_profile(
+    org_id: Annotated[str, typer.Option(help="Org to describe.")],
+    profile: ANNOTATION__PROFILE = None,
+):
+    """
+    Describe an org's readings, to choose a new district's irrigation_district_override.
+    Writes nothing.
+    """
+    adapter, sink, others, _ = _irrigation_orgs(org_id)
+    readings = sink.irrigation_reading_profile()
+    if not readings["rows"]:
+        _refuse(f"No readings for {org_id}")
+
+    typer.echo(f"Readings of {org_id}")
+    typer.echo(f"  rows:          {readings['rows']:,}")
+    typer.echo(f"  devices:       {readings['devices']:,}")
+    typer.echo(f"  first reading: {readings['first_reading']}")
+    typer.echo(f"  last reading:  {readings['last_reading']}")
+    typer.echo(
+        f"  daily coverage: {readings['days_with_readings']:,} of {readings['days_spanned']:,} days "
+        f"have readings; median {float(readings['median_devices_per_day']):,.0f} devices a day"
+    )
+    typer.echo(
+        "  reporting interval: "
+        + (
+            ", ".join(f"{m} min ({share:.1%})" for m, share in readings["intervals"])
+            or "unknown"
+        )
+    )
+    typer.echo(
+        "  stored UTC offsets: "
+        + ", ".join(f"{offset} ({count:,})" for offset, count in readings["offsets"])
+    )
+
+    overrides = {org_id: adapter.irrigation_district_override} | others
+    percentiles = sink.interval_value_percentiles(list(overrides))
+    typer.echo("")
+    typer.echo("Interval values above 0, in the unit stored (CF)")
+    typer.echo(
+        f"  {'org_id':<30}{'P10':>9}{'P50':>9}{'P90':>9}{'P99':>9}{'override':>10}"
+    )
+    for org, override in overrides.items():
+        values = percentiles.get(org)
+        columns = (
+            "".join(f"{value:>9.2f}" for value in values)
+            if values
+            else f"{'no readings above 0':>36}"
+        )
+        typer.echo(
+            f"  {org:<30}{columns}{'-' if override is None else f'{override:g}':>10}"
+        )
+
+
+@app.command()
+@sets_environment_from_profile
+def backfill_irrigation_detection(
+    org_id: Annotated[str, typer.Option(help="Org to classify.")],
+    override: Annotated[
+        float,
+        typer.Option(
+            help="District override to classify with, a number of CF above 0."
+        ),
+    ],
+    start_date: Annotated[
+        datetime,
+        typer.Option(
+            help="First Pacific day, YYYY-MM-DD. Defaults to the day of the first reading."
+        ),
+    ] = None,
+    end_date: Annotated[
+        datetime,
+        typer.Option(help="Last Pacific day, YYYY-MM-DD. Defaults to today."),
+    ] = None,
+    allow_removal: Annotated[
+        bool,
+        typer.Option(
+            "--allow-removal",
+            help="Remove stored detection rows of the range whose reading is gone or has lost its value.",
+        ),
+    ] = False,
+    profile: ANNOTATION__PROFILE = None,
+):
+    """
+    Classify a new district's history as irrigation or not, then build its irrigation events.
+    Writes the production detection table. Only for a district that nothing else detects yet:
+    one without an irrigation_district_override, and not listed in the Snowflake task.
+    """
+    try:
+        validate_irrigation_district_override(org_id, override)
+    except ValueError as e:
+        _refuse(str(e))
+    adapter, sink, others, mode = _irrigation_orgs(org_id)
+    if adapter.irrigation_district_override is not None:
+        _refuse(
+            f"{org_id} already has an irrigation_district_override, so its detection may be running. "
+            "Recompute it with the event-resync DAG (recompute_detection), which does not write "
+            "beside the daily detection."
+        )
+    # Until detection is live, the task writes the orgs of its own list, configured here or not.
+    # Once it is live the task is suspended and the list goes away.
+    if mode != IrrigationDetectionMode.LIVE:
+        try:
+            detected_by_task = sink.is_detected_by_snowflake_task()
+        except Exception as e:
+            _refuse(
+                f"Could not read the Snowflake task's district list, so cannot tell whether it "
+                f"already writes {org_id}'s detection: {e}"
+            )
+        if detected_by_task:
+            _refuse(
+                f"{org_id} is listed in IRRIGATION_DISTRICT_OVERRIDES: the Snowflake task already "
+                "writes its detection"
+            )
+    today = datetime.now(PACIFIC).date()
+    first_reading_day = sink.first_reading_day()
+    if first_reading_day is None:
+        _refuse(f"No readings for {org_id}")
+    first_day = start_date.date() if start_date else first_reading_day
+    last_day = end_date.date() if end_date else today
+    if last_day > today:
+        _refuse(f"--end-date {last_day} is after today, {today}")
+    if first_day > last_day:
+        _refuse(f"The first day, {first_day}, is after the last, {last_day}")
+    if not sink.count_readings(first_day, last_day):
+        _refuse(f"No readings for {org_id} from {first_day} to {last_day}")
+
+    windows = _day_windows(first_day, last_day, IRRIGATION_BACKFILL_WINDOW_DAYS)
+    for number, (window_first, window_last) in enumerate(windows, start=1):
+        typer.echo(
+            f"Detection window {number} of {len(windows)}: {window_first} to {window_last}"
+        )
+        try:
+            typer.echo(
+                "  "
+                + sink.replace_irrigation_hours(
+                    override, window_first, window_last, allow_removal
+                )
+            )
+        except Exception as e:
+            done = (
+                f"{first_day} to {window_first - timedelta(days=1)} ({number - 1} of {len(windows)} windows)"
+                if number > 1
+                else "none"
+            )
+            _refuse(
+                f"Failed at {window_first} to {window_last}: {e}\n"
+                f"Windows done: {done}. The failed window is unchanged and no events were built.\n"
+                "To continue, fix the cause and run the same command again: the windows already done "
+                "are rewritten, and the events are built once every window succeeds."
+            )
+
+    typer.echo(f"Building irrigation events from {first_day} to {last_day}")
+    try:
+        sink.backfill_irrigation_detection(
+            f"backfill-irrigation-detection-{datetime.now().isoformat()}",
+            datetime.combine(first_day, datetime.min.time()),
+            datetime.combine(last_day, datetime.min.time()),
+        )
+    except Exception as e:
+        _refuse(
+            f"Detection is done, but building the events failed: {e}\n"
+            "Run the same command again, or only the events with: "
+            f"python cli.py backfill-irrigation --org-ids {org_id} "
+            f"--start-date {first_day} --end-date {last_day}"
+        )
+
+    overrides = {org_id: override} | others
+    shares = sink.irrigation_shares(list(overrides))
+    typer.echo("")
+    typer.echo("Validation: all detection rows of each district")
+    typer.echo(
+        f"  {'org_id':<30}{'override':>10}{'hours':>14}{'irrigating':>12}{'at 100 cap':>12}"
+    )
+    for org, value in overrides.items():
+        hours, irrigating, capped = shares.get(org, (0, 0, 0))
+        columns = (
+            f"{hours:>14,}{irrigating / hours:>12.2%}{capped / hours:>12.2%}"
+            if hours
+            else f"{'no rows':>14}"
+        )
+        typer.echo(f"  {org:<30}{value:>10g}{columns}")
+    typer.echo("")
+    typer.echo(
+        f"Next, set the override: python cli.py config update-source {org_id} "
+        f"--config irrigation_district_override={override:g}"
+    )
+    typer.echo(
+        "It turns on daily detection only when irrigation_detection_mode is live: see docs/pipeline.md"
+    )
+
+
+def _day_windows(first_day: date, last_day: date, size: int) -> list:
+    """first_day..last_day as consecutive (first, last) ranges of at most size days."""
+    windows = []
+    while first_day <= last_day:
+        window_last = min(first_day + timedelta(days=size - 1), last_day)
+        windows.append((first_day, window_last))
+        first_day = window_last + timedelta(days=1)
+    return windows
+
+
 @app.command()
 @sets_environment_from_profile
 def download_intermediate_output(
@@ -440,6 +678,13 @@ def update_source(
             help="Type-specific config as key=value (repeatable)",
         ),
     ] = [],
+    unset: Annotated[
+        List[str],
+        typer.Option(
+            "--unset",
+            help="Setting to remove from the source (repeatable). Only irrigation_district_override can be unset.",
+        ),
+    ] = [],
     profile: ANNOTATION__PROFILE = None,
 ):
     """
@@ -456,7 +701,7 @@ def update_source(
 
     new_sink_configuration.update(parse_kv_pairs(config))
 
-    update_source_configuration(new_sink_configuration)
+    update_source_configuration(new_sink_configuration, unset)
 
 
 @config_app.command()
@@ -555,6 +800,21 @@ def update_post_processor(
     Toggles post processor "should run" configuration in database.
     """
     update_post_processor_configuration(should_run)
+
+
+@config_app.command()
+@sets_environment_from_profile
+def update_irrigation_detection(
+    mode: Annotated[
+        IrrigationDetectionMode,
+        typer.Argument(help="Who writes the irrigation detection table."),
+    ],
+    profile: Annotated[str, typer.Option(help=HELP_MESSAGE__PROFILE)] = None,
+):
+    """
+    Sets where irrigation detection runs, in database.
+    """
+    update_irrigation_detection_configuration(mode.value)
 
 
 @config_app.command()

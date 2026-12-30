@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as clock_time, timedelta
 import logging
 import time
 from typing import List, Set
@@ -23,6 +23,12 @@ IRRIGATION_MAX_LOOKBACK_DAYS = 365
 # Tables read by leak and irrigation event building, relative to the sink's database
 DETECTION_TABLE = "wavelet.global_irrigation_detection"
 READINGS_TABLE = "ami_connect.readings"
+# Written instead of DETECTION_TABLE while detection from the DAGs is being compared with the
+# Snowflake task
+SHADOW_DETECTION_TABLE = "wavelet.global_irrigation_detection_shadow"
+PROFILE_TABLE = "wavelet.irrigation_meter_profile"
+# The Snowflake task's own list of the orgs it detects, to be dropped with the task
+TASK_DISTRICTS_FUNCTION = "wavelet.irrigation_district_overrides"
 # Size of each window when recomputing irrigation history
 IRRIGATION_BACKFILL_WINDOW_DAYS = 30
 
@@ -41,6 +47,34 @@ DAILY_DETECTION_TASK_SCHEMA = "WAVELET"
 DETECTION_TASK_MARGIN_HOURS = 2
 DETECTION_TASK_POLL_SECONDS = 60
 DETECTION_TASK_MAX_POLLS = 180
+
+# The irrigation detection coverage check: full Pacific days before today that must be
+# classified, how far back older gaps are looked for, and most gaps of each kind it logs
+COVERAGE_CHECK_DAYS = 29
+COVERAGE_BACKFILL_LOOKBACK_DAYS = 200
+COVERAGE_MAX_LOGGED = 30
+
+# Irrigation detection, ported from sql/irrigation_detection_profile.sql, which documents the rules
+PACIFIC = pytz.timezone("America/Los_Angeles")
+# The daily run classifies the readings since midnight Pacific this many days back
+IRRIGATION_DETECTION_WINDOW_DAYS = 30
+# Snowflake cancels a statement of the daily detection after this long. Otherwise one could go on
+# after the task's time limit released the pool, and commit beside the next writer. Three can
+# follow one another (renewal, rows, renewal again) and must fit in IRRIGATION_DETECTION_TIMEOUT.
+IRRIGATION_STATEMENT_TIMEOUT_SECONDS = 35 * 60
+# The function IRRIGATION_AMOUNT of that file, over a reading u, its meter's profile p and the
+# district override o. It must give the same result.
+IRRIGATION_AMOUNT_SQL = """IFF(
+                    GREATEST(u.interval_value, 0) >= 3 * GREATEST(p.baseline, 0.1::FLOAT)
+                    AND GREATEST(u.interval_value, 0) - p.baseline >= GREATEST(p.baseline + 3, 3)
+                    AND (
+                        GREATEST(u.interval_value, 0) - p.baseline
+                            >= IFF(COALESCE(o.override, 0) = 0, 16.0::FLOAT, o.override)
+                        OR COALESCE(p.passes_gate, FALSE)
+                    ),
+                    LEAST(GREATEST(u.interval_value, 0) - p.baseline, 100),
+                    0
+                )::FLOAT"""
 
 
 class RawSnowflakeTableLoader(ABC):
@@ -263,6 +297,7 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
         metrics: Metrics,
         detection_table: str = DETECTION_TABLE,
         readings_table: str = READINGS_TABLE,
+        profile_table: str = PROFILE_TABLE,
     ):
         self.org_id = org_id
         self.org_timezone = org_timezone
@@ -270,6 +305,7 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
         # The tables leak and irrigation event building read. Tests point them at their own copies.
         self.detection_table = detection_table
         self.readings_table = readings_table
+        self.profile_table = profile_table
         super().__init__(sink_config, metrics)
 
     def store_raw(self, run_id: str, extract_outputs: ExtractOutput):
@@ -1274,6 +1310,561 @@ class SnowflakeStorageSink(BaseAMIStorageSink):
         logger.info(f"Recomputed irrigation detection for {self.org_id}: {message}")
         return message
 
+    def classify_irrigation_hours(
+        self,
+        district_override: float,
+        refresh_profiles: bool,
+        target_table: str = None,
+        run_at: datetime = None,
+    ) -> int:
+        """
+        The procedure RUN_ALL_IRRIGATION for this org: add to the target table a detection row
+        for every reading since midnight Pacific 30 days back that has none there. Returns the
+        number of rows added.
+
+        When the profiles cannot be renewed, the readings are still classified with the ones there
+        are, and the renewal is then tried once more, letting its error out.
+        """
+        self._require_district_override(district_override)
+        target_table = target_table or self.detection_table
+        run_at = run_at or datetime.now(PACIFIC)
+        first_day = run_at.astimezone(PACIFIC).date() - timedelta(
+            days=IRRIGATION_DETECTION_WINDOW_DAYS
+        )
+        window_start = self._pacific_midnight(first_day)
+
+        with self.metrics.timed_task(
+            "snowflake_storage_sink.classify_irrigation_hours",
+            tags={"org_id": self.org_id},
+        ):
+            cursor = self.sink_config.connection().cursor()
+
+            # A limit Snowflake applies to each statement of this session. Unlike the task's time
+            # limit, it stops the statement in Snowflake and raises an ordinary error, which the
+            # fallback below handles.
+            cursor.execute(
+                f"alter session set statement_timeout_in_seconds = {IRRIGATION_STATEMENT_TIMEOUT_SECONDS}"
+            )
+            try:
+                # A row without FLOWTIME cannot be matched to its reading, which would be written again
+                cursor.execute(
+                    f"""
+                    select count(*)
+                    from (
+                        select g.source
+                        from {target_table} g
+                        where g.source = ?
+                          and g.timestamp >= to_timestamp_ntz(?::date)
+                        group by g.source
+                        having count_if(g.flowtime is null) > 0.01 * count(*)
+                    )
+                    """,
+                    [self.org_id, first_day.isoformat()],
+                )
+                if cursor.fetchone()[0] > 0:
+                    raise Exception(
+                        f"Nothing written: more than 1 percent of {self.org_id}'s rows in {target_table} "
+                        f"since {first_day} have no FLOWTIME"
+                    )
+
+                refresh_failed = False
+                if refresh_profiles:
+                    try:
+                        self._refresh_irrigation_profiles(cursor, window_start, run_at)
+                    except Exception:
+                        logger.exception(
+                            f"Could not renew irrigation profiles of {self.org_id}, classifying with the ones there are"
+                        )
+                        refresh_failed = True
+
+                rows = self._insert_irrigation_rows(
+                    cursor,
+                    target_table,
+                    district_override,
+                    readings_ctes=f"""
+                    classified as (
+                        select g.source, g.device_id, g.flowtime
+                        from {target_table} g
+                        where g.source = ?
+                          and g.flowtime >= ?::timestamp_tz
+                    ),
+                    to_classify as (
+                        select r.org_id, r.device_id, r.flowtime, r.interval_value
+                        from {self.readings_table} r
+                        left join classified c
+                          on c.source = r.org_id and c.device_id = r.device_id and c.flowtime = r.flowtime
+                        where r.org_id = ?
+                          and r.interval_value is not null
+                          and r.flowtime >= ?::timestamp_tz and r.flowtime < ?::timestamp_tz
+                          and c.device_id is null
+                    )""",
+                    readings_params=[
+                        self.org_id,
+                        window_start.isoformat(),
+                        self.org_id,
+                        window_start.isoformat(),
+                        run_at.isoformat(),
+                    ],
+                )
+                logger.info(
+                    f"Irrigation detection for {self.org_id}: {rows} rows added to {target_table}"
+                )
+
+                if refresh_failed:
+                    self._refresh_irrigation_profiles(cursor, window_start, run_at)
+                return rows
+            finally:
+                cursor.execute("alter session unset statement_timeout_in_seconds")
+
+    def replace_irrigation_hours(
+        self,
+        district_override: float,
+        first_day: date,
+        last_day: date,
+        allow_removal: bool,
+        run_at: datetime = None,
+    ) -> str:
+        """
+        The procedure RECOMPUTE_IRRIGATION for this org: replace the detection rows of the
+        Pacific days first_day..last_day (both included) with the classification of their
+        readings, in one transaction.
+
+        Raises, having changed nothing, when rows without a reading would be removed and
+        allow_removal is false, or when a reading of the range belongs to a meter without a
+        profile.
+        """
+        self._require_district_override(district_override)
+        run_at = run_at or datetime.now(PACIFIC)
+        end_day = last_day + timedelta(days=1)
+        range_start = self._pacific_midnight(first_day)
+        range_end = self._pacific_midnight(end_day)
+        range_bounds = [range_start.isoformat(), range_end.isoformat()]
+        # A reading of the range: org, value, its instant in the range and before the run
+        in_range = """r.org_id = ?
+                      and r.interval_value is not null
+                      and r.flowtime >= ?::timestamp_tz and r.flowtime < ?::timestamp_tz
+                      and r.flowtime < ?::timestamp_tz"""
+        in_range_params = [self.org_id, *range_bounds, run_at.isoformat()]
+        # A detection row of the range. One without FLOWTIME is placed by its clock.
+        row_in_range = """source = ?
+                      and ((flowtime >= ?::timestamp_tz and flowtime < ?::timestamp_tz)
+                           or (flowtime is null
+                               and timestamp >= to_timestamp_ntz(?::date)
+                               and timestamp < to_timestamp_ntz(?::date)))"""
+        row_in_range_params = [
+            self.org_id,
+            *range_bounds,
+            first_day.isoformat(),
+            end_day.isoformat(),
+        ]
+
+        with self.metrics.timed_task(
+            "snowflake_storage_sink.replace_irrigation_hours",
+            tags={"org_id": self.org_id},
+        ):
+            cursor = self.sink_config.connection().cursor()
+            self._refresh_irrigation_profiles(cursor, range_start, run_at)
+
+            cursor.execute("BEGIN")
+            try:
+                cursor.execute(
+                    f"""
+                    select count_if(g.flowtime is null),
+                           count_if(g.flowtime is not null and r.device_id is not null),
+                           count_if(g.flowtime is not null and r.device_id is null)
+                    from (
+                        select device_id, flowtime
+                        from {self.detection_table}
+                        where {row_in_range}
+                    ) g
+                    left join (
+                        select device_id, flowtime, max(interval_value) as value
+                        from {self.readings_table}
+                        where org_id = ? and flowtime >= ?::timestamp_tz and flowtime < ?::timestamp_tz
+                        group by device_id, flowtime
+                    ) r on r.device_id = g.device_id and r.flowtime = g.flowtime
+                    where r.device_id is null or r.value is null
+                    """,
+                    [*row_in_range_params, self.org_id, *range_bounds],
+                )
+                # Snowflake's count_if gives null, not 0, when no row is left to count
+                without_flowtime, value_lost, reading_gone = (
+                    count or 0 for count in cursor.fetchone()
+                )
+                removed = without_flowtime + value_lost + reading_gone
+                if removed > 0 and not allow_removal:
+                    raise Exception(
+                        f"NOTHING CHANGED for {self.org_id}: {removed} detection rows of the range would be "
+                        f"removed ({without_flowtime} without FLOWTIME, {value_lost} whose reading has lost its "
+                        f"value, {reading_gone} whose reading is gone); allow removal to remove them"
+                    )
+
+                cursor.execute(
+                    f"""
+                    delete from {self.detection_table}
+                    where {row_in_range}
+                    """,
+                    row_in_range_params,
+                )
+                rows_deleted = cursor.rowcount
+
+                rows_inserted = self._insert_irrigation_rows(
+                    cursor,
+                    self.detection_table,
+                    district_override,
+                    readings_ctes=f"""
+                    to_classify as (
+                        select r.org_id, r.device_id, r.flowtime, r.interval_value
+                        from {self.readings_table} r
+                        where {in_range}
+                    )""",
+                    readings_params=in_range_params,
+                )
+
+                # The insert leaves out a reading whose meter has no profile
+                cursor.execute(
+                    f"""
+                    select count(*)
+                    from {self.readings_table} r
+                    left join (
+                        select distinct device_id
+                        from {self.profile_table}
+                        where source = ?
+                    ) p on p.device_id = r.device_id
+                    where {in_range}
+                      and p.device_id is null
+                    """,
+                    [self.org_id, *in_range_params],
+                )
+                if cursor.fetchone()[0] > 0:
+                    raise Exception(
+                        f"Nothing changed for {self.org_id}: the range holds readings of meters that have no profile"
+                    )
+                cursor.execute("COMMIT")
+            except BaseException:
+                # Includes a task timeout, which must not leave the table locked
+                cursor.execute("ROLLBACK")
+                raise
+
+        message = (
+            f"irrigation recompute complete for {self.org_id}: "
+            f"{rows_deleted} rows deleted, {rows_inserted} inserted"
+        )
+        logger.info(message)
+        return message
+
+    def _refresh_irrigation_profiles(
+        self, cursor, active_since: datetime, run_at: datetime
+    ) -> int:
+        """
+        The procedure REFRESH_IRRIGATION_PROFILES for this org: a new profile for each meter with
+        a reading since active_since that has none, has one of an earlier month, or has a thin one
+        of an earlier day. Returns the number of profiles written.
+        """
+        profile_date = run_at.astimezone(PACIFIC).date().isoformat()
+        active_since = active_since.isoformat()
+        run_at = run_at.isoformat()
+        cursor.execute(
+            f"""
+            insert into {self.profile_table}
+                (source, device_id, profile_date, history_start, history_end, n_readings, n_nonzero, baseline,
+                 n_winter, winter_median, n_summer, summer_median, passes_gate, computed_at)
+            with active as (
+                select r.org_id, r.device_id, max(r.flowtime) as last_flowtime
+                from {self.readings_table} r
+                where r.org_id = ?
+                  and r.interval_value is not null
+                  and r.flowtime >= ?::timestamp_tz
+                  and r.flowtime < ?::timestamp_tz
+                group by r.org_id, r.device_id
+            ),
+            newest as (
+                select p.source, p.device_id, p.profile_date, p.n_readings,
+                       min(p.profile_date) over (partition by p.source, p.device_id) as first_profile_date
+                from {self.profile_table} p
+                where p.source = ?
+                qualify row_number() over (partition by p.source, p.device_id order by p.profile_date desc, p.computed_at desc) = 1
+            ),
+            due as (
+                select a.org_id, a.device_id, dateadd('year', -2, a.last_flowtime) as history_start
+                from active a
+                left join newest n on n.source = a.org_id and n.device_id = a.device_id
+                where n.device_id is null
+                   or n.profile_date < date_trunc('month', ?::date)
+                   or (n.profile_date < ?::date
+                       and n.n_readings < 360
+                       and n.first_profile_date > dateadd('day', -15, ?::date))
+            ),
+            history as (
+                select r.org_id, r.device_id, d.history_start,
+                       greatest(r.interval_value, 0) as reading,
+                       month(convert_timezone('America/Los_Angeles', r.flowtime)) as month_num
+                from {self.readings_table} r
+                join due d on d.org_id = r.org_id and d.device_id = r.device_id
+                where r.org_id = ?
+                  and r.interval_value is not null
+                  and r.flowtime >= dateadd('year', -2, ?::timestamp_tz)
+                  and r.flowtime >= d.history_start
+                  and r.flowtime < ?::timestamp_tz
+            ),
+            figures as (
+                select org_id, device_id, min(history_start) as history_start,
+                       count(*) as n_readings,
+                       count_if(reading > 0) as n_nonzero,
+                       percentile_cont(0.1) within group (order by iff(reading > 0, reading, null)) as p10_nonzero,
+                       median(iff(reading > 0, reading, null)) as median_nonzero,
+                       count_if(month_num in (1, 2)) as n_winter,
+                       coalesce(median(iff(month_num in (1, 2), reading, null)), 0)::float as winter_median,
+                       count_if(month_num in (7, 8)) as n_summer,
+                       coalesce(median(iff(month_num in (7, 8), reading, null)), 0)::float as summer_median
+                from history
+                group by org_id, device_id
+            )
+            select org_id, device_id, ?::date, history_start, ?::timestamp_tz, n_readings, n_nonzero,
+                   (case when n_nonzero > 10 then p10_nonzero when n_nonzero > 0 then median_nonzero else 0 end)::float,
+                   n_winter, winter_median, n_summer, summer_median,
+                   iff(winter_median < 0.1::float,
+                       summer_median / 0.1::float,
+                       (summer_median - winter_median) / nullif(winter_median, 0)) >= 0.30::float,
+                   current_timestamp()::timestamp_tz
+            from figures
+            """,
+            [
+                self.org_id,
+                active_since,
+                run_at,
+                self.org_id,
+                profile_date,
+                profile_date,
+                profile_date,
+                self.org_id,
+                active_since,
+                run_at,
+                profile_date,
+                run_at,
+            ],
+        )
+        profiles_written = cursor.rowcount
+        logger.info(
+            f"Irrigation profiles for {self.org_id}: {profiles_written} written"
+        )
+        return profiles_written
+
+    def _insert_irrigation_rows(
+        self,
+        cursor,
+        target_table: str,
+        district_override: float,
+        readings_ctes: str,
+        readings_params: list,
+    ) -> int:
+        """
+        Judge the readings of the to_classify expression against their meters' current profiles
+        and add their rows to target_table. The daily run and the recompute both write through
+        here, so they cannot disagree. A reading of a meter without a profile gets no row.
+        """
+        cursor.execute(
+            f"""
+            insert into {target_table}
+                (source, device_id, timestamp, flowtime, total_reading, non_irrigation_reading, irrigation_reading, profile_date)
+            with overrides as (
+                select ?::varchar as org, ?::float as override
+            ),
+            {readings_ctes},
+            current_profile as (
+                select source, device_id, profile_date, baseline, passes_gate
+                from {self.profile_table}
+                where source = ?
+                qualify row_number() over (partition by source, device_id order by profile_date desc, computed_at desc) = 1
+            ),
+            judged as (
+                select u.org_id, u.device_id, u.flowtime,
+                       greatest(u.interval_value, 0) as reading,
+                       p.profile_date,
+                       {IRRIGATION_AMOUNT_SQL} as irrigation
+                from to_classify u
+                join current_profile p on p.source = u.org_id and p.device_id = u.device_id
+                join overrides o on o.org = u.org_id
+            )
+            select org_id, device_id, flowtime::timestamp_ntz, flowtime,
+                   round(reading, 4), round(reading - irrigation, 4), round(irrigation, 4),
+                   profile_date
+            from judged
+            """,
+            [self.org_id, district_override, *readings_params, self.org_id],
+        )
+        return cursor.rowcount
+
+    def _require_district_override(self, district_override: float):
+        # The rule would read a missing or zero override as 16
+        if not district_override:
+            raise ValueError(
+                f"Irrigation detection for {self.org_id} needs a district override"
+            )
+
+    def _pacific_midnight(self, day: date) -> datetime:
+        return PACIFIC.localize(datetime.combine(day, clock_time()))
+
+    def irrigation_reading_profile(self) -> dict:
+        """
+        What this org's readings look like, to judge whether irrigation can be detected on them
+        and to choose its district override. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select count(*), count(distinct device_id),
+                   to_char(min(flowtime), 'YYYY-MM-DD HH24:MI TZH:TZM'),
+                   to_char(max(flowtime), 'YYYY-MM-DD HH24:MI TZH:TZM')
+            from {self.readings_table}
+            where org_id = ?
+            """,
+            [self.org_id],
+        )
+        rows, devices, first_reading, last_reading = cursor.fetchone()
+        cursor.execute(
+            f"""
+            select count(*), datediff('day', min(day), max(day)) + 1, median(devices)
+            from (
+                select convert_timezone('America/Los_Angeles', flowtime)::date as day,
+                       count(distinct device_id) as devices
+                from {self.readings_table}
+                where org_id = ?
+                group by 1
+            )
+            """,
+            [self.org_id],
+        )
+        days_with_readings, days_spanned, median_devices_per_day = cursor.fetchone()
+        cursor.execute(
+            f"""
+            select minutes, count(*) / sum(count(*)) over ()
+            from (
+                select datediff(
+                           'minute', lag(flowtime) over (partition by device_id order by flowtime), flowtime
+                       ) as minutes
+                from {self.readings_table}
+                where org_id = ?
+            )
+            where minutes is not null
+            group by minutes
+            order by 2 desc
+            limit 3
+            """,
+            [self.org_id],
+        )
+        intervals = [(minutes, float(share)) for minutes, share in cursor.fetchall()]
+        cursor.execute(
+            f"""
+            select to_char(flowtime, 'TZH:TZM') as utc_offset, count(*)
+            from {self.readings_table}
+            where org_id = ?
+            group by 1
+            order by 2 desc
+            """,
+            [self.org_id],
+        )
+        offsets = [(offset, count) for offset, count in cursor.fetchall()]
+        return {
+            "rows": rows,
+            "devices": devices,
+            "first_reading": first_reading,
+            "last_reading": last_reading,
+            "days_with_readings": days_with_readings,
+            "days_spanned": days_spanned,
+            "median_devices_per_day": median_devices_per_day,
+            "intervals": intervals,
+            "offsets": offsets,
+        }
+
+    def interval_value_percentiles(self, org_ids: List[str]) -> dict:
+        """
+        org_id -> (P10, P50, P90, P99) of its interval values above 0, for the given orgs that
+        have any. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select org_id,
+                   percentile_cont(0.1) within group (order by interval_value),
+                   percentile_cont(0.5) within group (order by interval_value),
+                   percentile_cont(0.9) within group (order by interval_value),
+                   percentile_cont(0.99) within group (order by interval_value)
+            from {self.readings_table}
+            where org_id in ({", ".join("?" for _ in org_ids)})
+              and interval_value > 0
+            group by org_id
+            """,
+            list(org_ids),
+        )
+        return {row[0]: tuple(row[1:]) for row in cursor.fetchall()}
+
+    def is_detected_by_snowflake_task(self) -> bool:
+        """
+        Whether the Snowflake task's district list names this org. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"select count(*) from table({TASK_DISTRICTS_FUNCTION}()) where org = ?",
+            [self.org_id],
+        )
+        return cursor.fetchone()[0] > 0
+
+    def first_reading_day(self) -> date:
+        """
+        Pacific day of this org's first reading with a value, or None without any. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select to_char(convert_timezone('America/Los_Angeles', min(flowtime))::date, 'YYYY-MM-DD')
+            from {self.readings_table}
+            where org_id = ? and interval_value is not null
+            """,
+            [self.org_id],
+        )
+        day = cursor.fetchone()[0]
+        return date.fromisoformat(day) if day else None
+
+    def count_readings(self, first_day: date, last_day: date) -> int:
+        """
+        This org's readings with a value on the Pacific days first_day..last_day. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select count(*)
+            from {self.readings_table}
+            where org_id = ? and interval_value is not null
+              and flowtime >= ?::timestamp_tz and flowtime < ?::timestamp_tz
+            """,
+            [
+                self.org_id,
+                self._pacific_midnight(first_day).isoformat(),
+                self._pacific_midnight(last_day + timedelta(days=1)).isoformat(),
+            ],
+        )
+        return cursor.fetchone()[0]
+
+    def irrigation_shares(self, org_ids: List[str]) -> dict:
+        """
+        org_id -> (hours, irrigating hours, hours at the 100 cap) of all its detection rows, for
+        the given orgs that have any. Reads only.
+        """
+        cursor = self.sink_config.connection().cursor()
+        cursor.execute(
+            f"""
+            select source, count(*),
+                   count_if(irrigation_reading > 0),
+                   count_if(irrigation_reading >= 100)
+            from {self.detection_table}
+            where source in ({", ".join("?" for _ in org_ids)})
+            group by source
+            """,
+            list(org_ids),
+        )
+        return {row[0]: tuple(row[1:]) for row in cursor.fetchall()}
+
     def request_event_resync(
         self,
         environments: List[str],
@@ -1727,3 +2318,99 @@ class SnowflakeReadingsHaveNoDataGapsCheck(BaseAMIDataQualityCheck):
                 f"Org {org_id} has {number_of_rows} rows on {date}. Reporting threshold is {float(local_threshold) * float(percent_of_threshold_before_reporting_gap)}."
             )
         return count == 0
+
+
+class SnowflakeIrrigationDetectionCoverageCheck(BaseAMIDataQualityCheck):
+    """
+    Assert that every recent reading of the orgs with an irrigation_district_override has a
+    detection row. To be enabled only once detection is live (see docs/pipeline.md).
+    """
+
+    def __init__(
+        self,
+        connection,
+        readings_table_name: str = "readings",
+        detection_table_name: str = DETECTION_TABLE,
+        sources_table_name: str = "configuration_sources",
+        today: date = None,
+    ):
+        super().__init__(connection)
+        self.readings_table_name = readings_table_name
+        self.detection_table_name = detection_table_name
+        self.sources_table_name = sources_table_name
+        # Pacific date; the day the check runs when not given
+        self.today = today
+
+    def name(self) -> str:
+        return "snowflake-irrigation-detection-coverage"
+
+    def notify_on_failure(self) -> bool:
+        return True
+
+    def check(self) -> bool:
+        cursor = self.connection.cursor()
+        cursor.execute(f"""
+            select org_id
+            from {self.sources_table_name}
+            where config:irrigation_district_override::float is not null
+            order by org_id
+            """)
+        orgs = [row[0] for row in cursor.fetchall()]
+        if not orgs:
+            logger.info(
+                "No org has an irrigation_district_override, no irrigation detection to check"
+            )
+            return True
+
+        today = self.today or datetime.now(PACIFIC).date()
+        recent_start = today - timedelta(days=COVERAGE_CHECK_DAYS)
+        start, end = (
+            PACIFIC.localize(datetime.combine(day, clock_time())).isoformat()
+            for day in (today - timedelta(days=COVERAGE_BACKFILL_LOOKBACK_DAYS), today)
+        )
+        placeholders = ", ".join("?" for _ in orgs)
+        cursor.execute(
+            f"""
+            select r.org_id,
+                   convert_timezone('America/Los_Angeles', r.flowtime)::date as day,
+                   count(*)
+            from {self.readings_table_name} r
+            left join (
+                select source, device_id, flowtime
+                from {self.detection_table_name}
+                where source in ({placeholders})
+                  and flowtime >= ?::timestamp_tz and flowtime < ?::timestamp_tz
+            ) d on d.source = r.org_id and d.device_id = r.device_id and d.flowtime = r.flowtime
+            where r.org_id in ({placeholders})
+              and r.interval_value is not null
+              and r.flowtime >= ?::timestamp_tz and r.flowtime < ?::timestamp_tz
+              and d.device_id is null
+            group by 1, 2
+            order by 2 desc, 1
+            """,
+            [*orgs, start, end, *orgs, start, end],
+        )
+        gaps = cursor.fetchall()
+        recent = [gap for gap in gaps if gap[1] >= recent_start]
+        older = [gap for gap in gaps if gap[1] < recent_start]
+        self._log_gaps(recent, f"since {recent_start} without a detection row")
+        # The daily detection does not go back this far, so these do not fail the check
+        self._log_gaps(
+            older,
+            f"before {recent_start} without a detection row; they need a backfill: the event-resync "
+            "DAG with recompute_detection from the first of these days",
+        )
+        return not recent
+
+    def _log_gaps(self, gaps: list, description: str):
+        """gaps: (org_id, day, count) rows, newest day first."""
+        if not gaps:
+            return
+        total = sum(count for _, _, count in gaps)
+        logger.info(
+            f"{total} readings on {len(gaps)} org days {description}. Newest first:"
+        )
+        for org_id, day, count in gaps[:COVERAGE_MAX_LOGGED]:
+            logger.info(f"  {org_id} {day}: {count}")
+        if len(gaps) > COVERAGE_MAX_LOGGED:
+            logger.info(f"  and {len(gaps) - COVERAGE_MAX_LOGGED} more org days")

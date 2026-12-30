@@ -18,6 +18,7 @@ from amicontrol.dags.demo_data_dags import (
 from amicontrol.dags.event_resync_dags import event_resync_dag_factory
 from amicontrol.dags.meter_read_dags import (
     ami_control_dag_factory,
+    irrigation_detection_extract_name,
     manual_run_params,
     staggered_schedule,
 )
@@ -57,6 +58,9 @@ for org_index, adapter in enumerate(sorted(utility_adapters, key=lambda a: a.org
         )
 
     # Scheduled runs
+    detecting_extract = irrigation_detection_extract_name(
+        config.irrigation_detection_mode(), adapter
+    )
     for scheduled_extract in adapter.scheduled_extracts():
         ami_control_dag_factory(
             f"{adapter.org_id}-ami-meter-read-dag-{scheduled_extract.name}",
@@ -68,6 +72,7 @@ for org_index, adapter in enumerate(sorted(utility_adapters, key=lambda a: a.org
             params={},
             adapter=adapter,
             on_failure_sns_notifier=on_failure_sns_notifier,
+            detects_irrigation=scheduled_extract.name == detecting_extract,
         )
 
 # Create DAGs for configured backfill runs
@@ -87,7 +92,11 @@ for backfill in backfills:
 #######################################################
 # Event resync DAG: rebuild events for a range and ask Wavelet to resync them
 #######################################################
-event_resync_dag_factory(utility_adapters, on_failure_sns_notifier)
+event_resync_dag_factory(
+    utility_adapters,
+    on_failure_sns_notifier,
+    irrigation_detection_mode=config.irrigation_detection_mode(),
+)
 
 #######################################################
 # Data quality check DAG
@@ -109,6 +118,7 @@ demo_data_dag_factory(
     config.should_run_post_processor(),
     schedule=DEMO_DATA_SCHEDULE,
     on_failure_sns_notifier=on_failure_sns_notifier,
+    irrigation_detection_mode=config.irrigation_detection_mode(),
 )
 
 #######################################################

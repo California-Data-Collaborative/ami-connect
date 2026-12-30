@@ -15,6 +15,7 @@ from amiadapters.configuration.database import (
     update_backfill_configuration,
     update_metrics_configuration,
     update_notification_configuration,
+    update_irrigation_detection_configuration,
     update_post_processor_configuration,
     update_sink_configuration,
     update_source_configuration,
@@ -205,6 +206,53 @@ class TestDatabase(BaseTestCase):
         self.assertIsNone(pipeline_config.metrics_type)
         self.assertEqual(expected["notifications"], notifications)
         self.assertEqual(expected["backfills"], backfills)
+
+    def _irrigation_detection_mode_from_row(self, extra_columns):
+        def fetch(cursor, table_name):
+            rows = self.fake_fetch(cursor, table_name)
+            if table_name == "configuration_pipeline":
+                rows[0].update(extra_columns)
+            return rows
+
+        with patch(
+            "amiadapters.configuration.database._fetch_table", side_effect=fetch
+        ):
+            return get_configuration(MagicMock())[2].irrigation_detection_mode
+
+    def test_irrigation_detection_mode__defaults_without_the_column_or_value(self):
+        for columns in ({}, {"irrigation_detection_mode": None}):
+            with self.subTest(columns=columns):
+                self.assertEqual(
+                    "snowflake_task", self._irrigation_detection_mode_from_row(columns)
+                )
+
+    def test_irrigation_detection_mode__reads_each_mode(self):
+        for mode in ("snowflake_task", "shadow", "live"):
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    mode,
+                    self._irrigation_detection_mode_from_row(
+                        {"irrigation_detection_mode": mode}
+                    ),
+                )
+
+    def test_irrigation_detection_mode__refuses_an_unknown_mode(self):
+        with self.assertRaises(ValueError):
+            self._irrigation_detection_mode_from_row(
+                {"irrigation_detection_mode": "on"}
+            )
+
+    def test_update_irrigation_detection_configuration_executes_update(self):
+        update_irrigation_detection_configuration(self.mock_connection, "shadow")
+
+        sql, params = self.mock_cursor.execute.call_args[0]
+        self.assertIn("SET irrigation_detection_mode = ?", sql)
+        self.assertEqual(("shadow",), params)
+
+    def test_update_irrigation_detection_configuration_refuses_an_unknown_mode(self):
+        with self.assertRaises(ValueError):
+            update_irrigation_detection_configuration(self.mock_connection, "on")
+        self.mock_cursor.execute.assert_not_called()
 
     def test_update_task_output_configuration_valid_s3_configuration_executes_queries(
         self,
@@ -501,6 +549,107 @@ class TestDatabase(BaseTestCase):
         )
         _, params = self.mock_cursor.execute.call_args_list[-1][0]
         self.assertEqual(21, json.loads(params[1])["max_extract_days"])
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_update_source_configuration_saves_irrigation_district_override(
+        self, mock_get_source
+    ):
+        mock_get_source.return_value = [
+            ("id1", "beacon_360", "org1", "UTC", json.dumps({}))
+        ]
+        update_source_configuration(
+            self.mock_connection,
+            {"org_id": "org1", "irrigation_district_override": "12.5"},
+        )
+        _, params = self.mock_cursor.execute.call_args_list[-1][0]
+        self.assertEqual(12.5, json.loads(params[1])["irrigation_district_override"])
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_update_source_configuration_keeps_saved_irrigation_district_override(
+        self, mock_get_source
+    ):
+        saved = {"irrigation_district_override": 12.5}
+        mock_get_source.return_value = [
+            ("id1", "beacon_360", "org1", "UTC", json.dumps(saved))
+        ]
+        update_source_configuration(
+            self.mock_connection, {"org_id": "org1", "timezone": "America/Chicago"}
+        )
+        _, params = self.mock_cursor.execute.call_args_list[-1][0]
+        self.assertEqual(12.5, json.loads(params[1])["irrigation_district_override"])
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_update_source_configuration_unset_removes_only_that_key(
+        self, mock_get_source
+    ):
+        saved = {
+            "use_raw_data_cache": False,
+            "max_extract_days": 21,
+            "irrigation_district_override": 12.5,
+        }
+        mock_get_source.return_value = [
+            ("id1", "beacon_360", "org1", "UTC", json.dumps(saved))
+        ]
+        update_source_configuration(
+            self.mock_connection,
+            {"org_id": "org1"},
+            unset=["irrigation_district_override"],
+        )
+        _, params = self.mock_cursor.execute.call_args_list[-1][0]
+        self.assertEqual(
+            {"use_raw_data_cache": False, "max_extract_days": 21},
+            json.loads(params[1]),
+        )
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_update_source_configuration_unset_of_a_setting_not_set_succeeds(
+        self, mock_get_source
+    ):
+        mock_get_source.return_value = [
+            ("id1", "beacon_360", "org1", "UTC", json.dumps({}))
+        ]
+        update_source_configuration(
+            self.mock_connection,
+            {"org_id": "org1"},
+            unset=["irrigation_district_override"],
+        )
+        _, params = self.mock_cursor.execute.call_args_list[-1][0]
+        self.assertNotIn("irrigation_district_override", json.loads(params[1]))
+
+    def test_update_source_configuration_refuses_to_unset_other_settings(self):
+        with self.assertRaises(ValueError) as ctx:
+            update_source_configuration(
+                self.mock_connection, {"org_id": "org1"}, unset=["max_extract_days"]
+            )
+        self.assertIn("Cannot unset max_extract_days", str(ctx.exception))
+        self.mock_cursor.execute.assert_not_called()
+
+    def test_update_source_configuration_refuses_to_set_and_unset_together(self):
+        with self.assertRaises(ValueError) as ctx:
+            update_source_configuration(
+                self.mock_connection,
+                {"org_id": "org1", "irrigation_district_override": "12"},
+                unset=["irrigation_district_override"],
+            )
+        self.assertIn("both set and unset", str(ctx.exception))
+        self.mock_cursor.execute.assert_not_called()
+
+    @patch("amiadapters.configuration.database._get_source_by_org_id")
+    def test_add_source_configuration_omits_unset_irrigation_district_override(
+        self, mock_get_source
+    ):
+        mock_get_source.return_value = []
+        add_source_configuration(
+            self.mock_connection,
+            {
+                "org_id": "CADC",
+                "type": "beacon_360",
+                "timezone": "UTC",
+                "max_extract_days": 21,
+            },
+        )
+        _, params = self.mock_cursor.execute.call_args[0]
+        self.assertNotIn("irrigation_district_override", json.loads(params[3]))
 
     @patch("amiadapters.configuration.database._get_source_by_org_id")
     def test_add_source_configuration_requires_max_extract_days(self, mock_get_source):

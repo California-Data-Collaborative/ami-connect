@@ -1,5 +1,7 @@
+import datetime
 from unittest.mock import MagicMock, Mock, patch
 
+from amiadapters.configuration.models import IrrigationDetectionMode
 from amicontrol.dags.demo_data_dags import (
     DEMO_DATA_SCHEDULE,
     WATER_TOWN,
@@ -14,9 +16,18 @@ def sink_of_type(type):
     return sink
 
 
-def build(sinks, should_run_post_processor=True):
+def build(
+    sinks,
+    should_run_post_processor=True,
+    mode=IrrigationDetectionMode.SNOWFLAKE_TASK,
+):
     return demo_data_dag_factory(
-        WATER_TOWN, sinks, should_run_post_processor, DEMO_DATA_SCHEDULE, None
+        WATER_TOWN,
+        sinks,
+        should_run_post_processor,
+        DEMO_DATA_SCHEDULE,
+        None,
+        irrigation_detection_mode=mode,
     )
 
 
@@ -75,3 +86,34 @@ class TestDemoDataDag(BaseTestCase):
             ("ami_connect.meters", "wavelet.recompute_irrigation"), args[2:]
         )
         extender_class.return_value.copy_readings.assert_called_once_with()
+
+    @patch("amicontrol.dags.demo_data_dags.DemoDataExtender")
+    def test_detects_from_the_sink_and_takes_the_pool_only_when_live(
+        self, extender_class
+    ):
+        for mode in IrrigationDetectionMode:
+            live = mode == IrrigationDetectionMode.LIVE
+            with self.subTest(mode=mode):
+                dag = build([sink_of_type("snowflake")], mode=mode)
+                dag.get_task("detect_irrigation").python_callable()
+
+                self.assertEqual(
+                    live, extender_class.call_args.kwargs["detects_from_sink"]
+                )
+                self.assertEqual(
+                    {
+                        "copy_readings": "default_pool",
+                        "detect_irrigation": (
+                            "irrigation_detection" if live else "default_pool"
+                        ),
+                        "post_process": "default_pool",
+                    },
+                    {task.task_id: task.pool for task in dag.tasks},
+                )
+                self.assertEqual(
+                    datetime.timedelta(hours=2) if live else None,
+                    dag.get_task("detect_irrigation").execution_timeout,
+                )
+
+    def test_the_demo_agency_has_its_own_override(self):
+        self.assertEqual(12.0, WATER_TOWN.irrigation_district_override)

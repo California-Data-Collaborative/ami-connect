@@ -4,10 +4,15 @@ import unittest
 from unittest.mock import MagicMock
 
 from airflow.exceptions import ParamValidationError
+from airflow.models.dagrun import DagRun
 from airflow.models.param import ParamsDict
+from airflow.utils.state import TaskInstanceState
 
+from amiadapters.storage.snowflake import IRRIGATION_STATEMENT_TIMEOUT_SECONDS
 from amicontrol.dags.meter_read_dags import (
+    IRRIGATION_DETECTION_TIMEOUT,
     ami_control_dag_factory,
+    irrigation_detection_extract_name,
     manual_run_params,
     STAGGER_WINDOW_MINUTES,
     STAGGER_WINDOW_START_HOUR,
@@ -165,3 +170,147 @@ class TestManualRunForm(unittest.TestCase):
             {},
         )
         self.assertEqual(("2026-10-01", "2026-10-04"), (start, end))
+
+
+def build_meter_read_dag(**kwargs):
+    adapter = MagicMock()
+    adapter.name.return_value = "vendor-my_org"
+    adapter.calculate_extract_range.return_value = ("start", "end")
+    dag = ami_control_dag_factory(
+        dag_id="my_org-ami-meter-read-dag-standard",
+        schedule=None,
+        params={},
+        adapter=adapter,
+        on_failure_sns_notifier=None,
+        **kwargs,
+    )
+    return dag, adapter
+
+
+def graph(dag):
+    """task id -> (downstream ids, trigger rule, pool, execution timeout)"""
+    return {
+        task.task_id: (
+            sorted(task.downstream_task_ids),
+            str(task.trigger_rule),
+            task.pool,
+            task.execution_timeout,
+        )
+        for task in dag.tasks
+    }
+
+
+def expected_task(downstream, trigger_rule="all_success", pool="default_pool"):
+    return (downstream, trigger_rule, pool, None)
+
+
+GRAPH_WITHOUT_DETECTION = {
+    "extract-vendor-my_org": expected_task(["transform-vendor-my_org"]),
+    "transform-vendor-my_org": expected_task(
+        ["load-raw-vendor-my_org", "load-transformed-vendor-my_org"]
+    ),
+    "load-raw-vendor-my_org": expected_task(["post-process-vendor-my_org"]),
+    "load-transformed-vendor-my_org": expected_task(["post-process-vendor-my_org"]),
+    "post-process-vendor-my_org": expected_task([]),
+}
+
+
+class TestIrrigationDetectionInMeterReadDag(BaseTestCase):
+
+    def post_process(self, load_raw_state, load_transformed_state):
+        dag, adapter = build_meter_read_dag(detects_irrigation=True)
+        states = {
+            "load-raw-vendor-my_org": load_raw_state,
+            "load-transformed-vendor-my_org": load_transformed_state,
+        }
+        dag_run = MagicMock(spec=DagRun)
+        dag_run.run_id = "r"
+        # A task id that is not a load task raises KeyError
+        dag_run.get_task_instance.side_effect = lambda task_id: (
+            None if states[task_id] == "missing" else MagicMock(state=states[task_id])
+        )
+        dag.get_task("post-process-vendor-my_org").python_callable(
+            dag_run=dag_run, params={}
+        )
+        return adapter
+
+    def test_graph_without_detection(self):
+        dag, _ = build_meter_read_dag()
+        self.assertEqual(GRAPH_WITHOUT_DETECTION, graph(dag))
+
+    def test_graph_with_detection(self):
+        dag, _ = build_meter_read_dag(detects_irrigation=True)
+        self.assertEqual(
+            GRAPH_WITHOUT_DETECTION
+            | {
+                "load-raw-vendor-my_org": expected_task(
+                    ["detect-irrigation-vendor-my_org"]
+                ),
+                "load-transformed-vendor-my_org": expected_task(
+                    ["detect-irrigation-vendor-my_org"]
+                ),
+                "detect-irrigation-vendor-my_org": (
+                    ["post-process-vendor-my_org"],
+                    "all_success",
+                    "irrigation_detection",
+                    datetime.timedelta(hours=2),
+                ),
+                "post-process-vendor-my_org": expected_task([], "all_done"),
+            },
+            graph(dag),
+        )
+
+    def test_detection_task_detects_for_the_run(self):
+        dag, adapter = build_meter_read_dag(detects_irrigation=True)
+        dag.get_task("detect-irrigation-vendor-my_org").python_callable(
+            adapter, dag_run=MagicMock(run_id="r")
+        )
+        adapter.detect_irrigation.assert_called_once_with("r")
+
+    def test_post_process_runs_when_both_loads_succeeded(self):
+        # Whatever became of the detection, which it does not look at
+        adapter = self.post_process(
+            TaskInstanceState.SUCCESS, TaskInstanceState.SUCCESS
+        )
+        adapter.post_process.assert_called_once_with("r", "start", "end")
+
+    def test_post_process_refuses_unless_both_loads_succeeded(self):
+        states = [s for s in TaskInstanceState if s != TaskInstanceState.SUCCESS]
+        for state in states + [None, "missing"]:
+            for loads in (
+                (state, TaskInstanceState.SUCCESS),
+                (TaskInstanceState.SUCCESS, state),
+            ):
+                with self.subTest(loads=loads):
+                    with self.assertRaisesRegex(Exception, "load did not succeed"):
+                        self.post_process(*loads)
+
+
+class TestIrrigationDetectionTimeLimit(BaseTestCase):
+
+    def test_the_statements_that_can_follow_one_another_fit_in_the_task_limit(self):
+        # Renewal of the profiles, the rows, and the renewal again
+        self.assertLess(
+            3 * IRRIGATION_STATEMENT_TIMEOUT_SECONDS,
+            IRRIGATION_DETECTION_TIMEOUT.total_seconds(),
+        )
+
+
+class TestIrrigationDetectionExtract(BaseTestCase):
+
+    def name_for(self, mode, extract_names, override=12.0):
+        adapter = MagicMock()
+        adapter.irrigation_district_override = override
+        adapter.scheduled_extracts.return_value = [
+            ScheduledExtract(name=name) for name in extract_names
+        ]
+        return irrigation_detection_extract_name(mode, adapter)
+
+    def test_the_standard_extract_or_else_the_first(self):
+        for mode in ("shadow", "live"):
+            self.assertEqual("standard", self.name_for(mode, ["lagged", "standard"]))
+            self.assertEqual("daily", self.name_for(mode, ["daily", "lagged"]))
+
+    def test_none_without_an_override_or_while_the_snowflake_task_runs_it(self):
+        self.assertIsNone(self.name_for("live", ["standard"], override=None))
+        self.assertIsNone(self.name_for("snowflake_task", ["standard"]))

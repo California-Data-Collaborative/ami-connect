@@ -5,12 +5,16 @@ from typing import Dict, List, Tuple
 
 from amiadapters.configuration.models import (
     ConfiguredAMISourceTypes,
+    IrrigationDetectionMode,
     MetricsBackendType,
     PipelineConfiguration,
     SourceConfigBase,
 )
 
 logger = logging.getLogger(__name__)
+
+# Source settings that update_source_configuration may remove.
+UNSETTABLE_SOURCE_SETTINGS = ("irrigation_district_override",)
 
 
 def get_configuration(snowflake_connection) -> Tuple[
@@ -121,6 +125,8 @@ def _parse_pipeline_configuration(all_config: dict) -> PipelineConfiguration:
         should_run_post_processor=row["run_post_processors"],
         should_publish_load_finished_events=row["publish_load_finished_events"],
         metrics_type=row["metrics_type"],
+        # .get: a database may not have the column yet, and the DAGs must still load
+        irrigation_detection_mode=row.get("irrigation_detection_mode"),
     )
 
 
@@ -156,6 +162,9 @@ def add_source_configuration(connection, source_configuration: dict):
         )
 
     config = new_source.type_specific_config_dict()
+    # Code older than this setting cannot parse a source that has the key, even as null
+    if config["irrigation_district_override"] is None:
+        del config["irrigation_district_override"]
 
     logger.info(f"Adding new source {new_source}")
     cursor.execute(
@@ -176,10 +185,19 @@ def add_source_configuration(connection, source_configuration: dict):
         _associate_sinks_with_source(cursor, new_source.org_id, sink_ids)
 
 
-def update_source_configuration(connection, new_values: dict):
+def update_source_configuration(connection, new_values: dict, unset: List[str] = None):
     if not new_values.get("org_id"):
         raise ValueError(f"Source configuration is missing field: org_id")
     org_id = new_values["org_id"].lower()
+
+    unset = unset or []
+    for name in unset:
+        if name not in UNSETTABLE_SOURCE_SETTINGS:
+            raise ValueError(
+                f"Cannot unset {name}. Settings that can be unset: {', '.join(UNSETTABLE_SOURCE_SETTINGS)}"
+            )
+        if name in new_values:
+            raise ValueError(f"Cannot both set and unset {name}")
 
     # Retrieve existing so that we can preserve previous values that aren't
     # being updated
@@ -207,6 +225,8 @@ def update_source_configuration(connection, new_values: dict):
 
     # Overwrite with any provided new values, preserving the existing values
     updated_source_config.update(new_values)
+    for name in unset:
+        updated_source_config.pop(name, None)
 
     # Validate
     new_source = _create_and_validate_source_config_from_dict(updated_source_config)
@@ -399,6 +419,19 @@ def update_post_processor_configuration(connection, should_run_post_processor: b
         SET run_post_processors = ?
     """,
         (should_run_post_processor,),
+    )
+
+
+def update_irrigation_detection_configuration(connection, mode: str):
+    mode = IrrigationDetectionMode(mode)
+    cursor = connection.cursor()
+    _ensure_pipeline_config_row_exists(cursor)
+    cursor.execute(
+        """
+        UPDATE configuration_pipeline
+        SET irrigation_detection_mode = ?
+    """,
+        (mode.value,),
     )
 
 

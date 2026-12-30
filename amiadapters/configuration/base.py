@@ -22,10 +22,16 @@ def add_source_configuration(new_source_configuration: dict):
     return database.add_source_configuration(connection, new_source_configuration)
 
 
-def update_source_configuration(new_source_configuration: dict):
-    logger.info(f"Updating sources in database with {new_source_configuration}")
+def update_source_configuration(
+    new_source_configuration: dict, unset: list[str] = None
+):
+    logger.info(
+        f"Updating sources in database with {new_source_configuration}, unsetting {unset}"
+    )
     connection = create_snowflake_from_secrets(secrets.get_secrets())
-    return database.update_source_configuration(connection, new_source_configuration)
+    return database.update_source_configuration(
+        connection, new_source_configuration, unset
+    )
 
 
 def remove_source_configuration(org_id: str):
@@ -62,6 +68,13 @@ def update_post_processor_configuration(should_run_post_processor: bool):
     all_secrets = secrets.get_secrets()
     connection = create_snowflake_from_secrets(all_secrets)
     database.update_post_processor_configuration(connection, should_run_post_processor)
+
+
+def update_irrigation_detection_configuration(mode: str):
+    logger.info(f"Updating irrigation detection mode in database to {mode}")
+    all_secrets = secrets.get_secrets()
+    connection = create_snowflake_from_secrets(all_secrets)
+    database.update_irrigation_detection_configuration(connection, mode)
 
 
 def update_metrics_configuration(metrics_configuration: dict):

@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -29,6 +30,9 @@ class TestBaseAdapter(BaseTestCase):
 
     def test_adapter_has_no_extract_limit_until_configuration_sets_it(self):
         self.assertIsNone(self.adapter.max_extract_days)
+
+    def test_adapter_has_no_irrigation_override_until_configuration_sets_it(self):
+        self.assertIsNone(self.adapter.irrigation_district_override)
 
     def test_datetime_from_iso_str__None_results_in_None(self):
         result = self.adapter.datetime_from_iso_str(None, self.adapter.org_timezone)
@@ -380,3 +384,53 @@ class TestPostProcess(BaseTestCase):
         self.assertEqual("run-1", run_id)
         self.assertEqual(timedelta(days=30), end - start)
         self.assertTrue(before <= end <= after)
+
+
+class TestDetectIrrigation(BaseTestCase):
+
+    def adapter(self, mode, should_run_post_processor=True):
+        adapter = Beacon360Adapter(
+            api_user="user",
+            api_password="pass",
+            use_cache=False,
+            pipeline_configuration=dataclasses.replace(
+                self.TEST_PIPELINE_CONFIGURATION,
+                irrigation_detection_mode=mode,
+                should_run_post_processor=should_run_post_processor,
+            ),
+            org_id="test-org",
+            org_timezone=pytz.timezone("Europe/Rome"),
+            configured_task_output_controller=self.TEST_TASK_OUTPUT_CONTROLLER_CONFIGURATION,
+            configured_metrics=self.TEST_METRICS_CONFIGURATION,
+            configured_sinks=[],
+        )
+        adapter.irrigation_district_override = 12.0
+        self.sink = MagicMock(spec=SnowflakeStorageSink)
+        adapter.storage_sinks = [MagicMock(), self.sink]
+        return adapter
+
+    def test_live_writes_the_detection_table_and_renews_profiles(self):
+        self.adapter("live").detect_irrigation("run-1")
+
+        self.sink.classify_irrigation_hours.assert_called_once_with(
+            12.0, refresh_profiles=True, target_table=None
+        )
+
+    def test_shadow_writes_the_shadow_table_and_leaves_profiles(self):
+        self.adapter("shadow").detect_irrigation("run-1")
+
+        self.sink.classify_irrigation_hours.assert_called_once_with(
+            12.0,
+            refresh_profiles=False,
+            target_table="wavelet.global_irrigation_detection_shadow",
+        )
+
+    def test_nothing_is_written_while_the_snowflake_task_runs_detection(self):
+        self.adapter("snowflake_task").detect_irrigation("run-1")
+
+        self.sink.classify_irrigation_hours.assert_not_called()
+
+    def test_skipped_when_post_processors_are_off(self):
+        self.adapter("live", should_run_post_processor=False).detect_irrigation("r")
+
+        self.sink.classify_irrigation_hours.assert_not_called()

@@ -9,8 +9,12 @@ CREATE TABLE if not exists configuration_pipeline (
     intermediate_output_local_output_path STRING,
     run_post_processors BOOLEAN NOT NULL DEFAULT TRUE,
     publish_load_finished_events BOOLEAN NOT NULL DEFAULT FALSE,
-    metrics_type STRING
+    metrics_type STRING,
+    irrigation_detection_mode STRING  -- snowflake_task (also when null), shadow or live
 );
+
+-- For databases created before the column
+ALTER TABLE configuration_pipeline ADD COLUMN IF NOT EXISTS irrigation_detection_mode STRING;
 
 -- =========================================
 -- SOURCES: utilities that should get Airflow DAGs
